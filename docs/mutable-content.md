@@ -4,139 +4,244 @@
 
 ## The Mutability Problem
 
-Content-addressed systems are inherently immutable: the ACI of a file is derived from its content, so any change produces a new ACI. For evolving content — a continuously updated feed, a software repository, a personal file storage root — users need a stable address that can be updated to point to new content versions.
+A content-addressed system is immutable by construction: change one byte and the root ACI changes. Feeds, software repositories, websites and personal file roots all need a **stable name** whose target can be updated.
 
-I2PFS provides **Mutable Pointers (MPs)**: signed DHT records that map a stable public key to a current root ACI.
+I2PFS provides **Mutable Pointers (MPs)**: signed, encrypted DHT records that map a long-term **channel address** to the channel's current root ACI.
+
+```
+channel address (Ed25519 public key A, shared with subscribers as i2pfsmp:…)
+        │  per long_epoch E (48 h):  A_E = h_E · A   (public derivation)
+        ▼
+DHT key  KDF("I2PFS v1 mp dht key", A_E ‖ E)  ──►  MP_VALUE record
+                                                     ├─ blinded_pub = A_E
+                                                     ├─ seq
+                                                     ├─ Enc_{k(A,E)}(root ACI)
+                                                     └─ Ed25519 signature by a_E
+```
+
+| Party | Knows | Can |
+|---|---|---|
+| DHT routers | The record | Verify the signature and the `dht_key` binding; enforce `seq`. They **cannot** tell which channel it is, link it to other epochs, or read the target. |
+| Subscribers | Channel address `A` | Compute this epoch's key, find the record, decrypt the root ACI |
+| Owner | Channel private key `a` | Sign updates for any epoch |
 
 ---
 
-## Mutable Pointer Key Blinding
+## Key Blinding
 
-To prevent the stable signing key from being a long-term tracking identifier in the DHT, I2PFS uses an **epoch-blinded signing scheme**:
+I2PFS uses Ed25519 key blinding, the same construction family used by Tor v3 onion services and by I2P's own encrypted LeaseSets. For channel key pair `(a, A = a·B)` and long epoch `E`:
 
-```python
-# Long-term stable key (the "channel address" shared with subscribers)
-mp_master_privkey = Ed25519_keygen()
-mp_master_pubkey  = corresponding_pubkey
-
-# Per-epoch blind factor (derived from master key; changes every 48 h)
-mp_blind_factor[epoch] = HKDF_SHA256(
-    ikm  = mp_master_privkey,
-    salt = "I2PFS-MP-blind",
-    info = uint64_le(epoch),
-    len  = 32
-)
-
-# Per-epoch signing key (derived; not the master key)
-mp_epoch_privkey[epoch], mp_epoch_pubkey[epoch] = Ed25519_derive_subkey(
-    master_key       = mp_master_privkey,
-    derivation_path  = "I2PFS-MP-epoch" || uint64_le(epoch)
-)
-
-# Per-epoch DHT key
-MP_DHT_key[epoch] = BLAKE3(
-    mp_master_pubkey || "I2PFS-MP-DHT" || uint64_le(epoch)
-)
+```
+h_E      = KDF64("I2PFS v1 mp blind", A ‖ u32 E)  reduced mod ℓ
+A_E      = h_E · A                     public:  anyone who knows A
+a_E      = h_E · a  mod ℓ              private: only the owner
+prefix_E = KDF("I2PFS v1 mp prefix", hash_prefix(a) ‖ u32 E)
 ```
 
-**`mp_master_pubkey`** is the persistent channel address shared with subscribers. Subscribers who know it can derive `MP_DHT_key[current_epoch]` to look up the current content pointer. The DHT record is signed with the epoch-specific subkey, which rotates every 48 hours. An observer who captures MP records from multiple epochs cannot link them to the same publisher without already knowing `mp_master_pubkey`.
+`(a_E, prefix_E)` is an Ed25519 expanded secret key whose public key is `A_E`. Signatures under it verify with **standard** Ed25519 against `A_E`. Without knowing `A`, the blinded keys `A_E` and `A_{E+1}` are unlinkable: under the discrete-log assumption they are indistinguishable from independent random keys.
+
+```rust
+use curve25519_dalek::{edwards::CompressedEdwardsY, Scalar};
+use ed25519_dalek::hazmat::{raw_sign, ExpandedSecretKey};
+use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
+use sha2::Sha512;
+
+pub struct BlindedKey {
+    pub esk: ExpandedSecretKey,
+    pub public: VerifyingKey,
+}
+
+fn blind_scalar(channel: &VerifyingKey, epoch: u32) -> Scalar {
+    Scalar::from_bytes_mod_order_wide(&kdf64("I2PFS v1 mp blind", &[channel.as_bytes(), &epoch.to_le_bytes()]))
+}
+
+/// Subscribers and anyone who knows the channel address.
+pub fn blind_public(channel: &VerifyingKey, epoch: u32) -> Option<VerifyingKey> {
+    let point = CompressedEdwardsY(*channel.as_bytes()).decompress()?;
+    VerifyingKey::from_bytes((blind_scalar(channel, epoch) * point).compress().as_bytes()).ok()
+}
+
+/// Channel owner only.
+pub fn blind_secret(master: &SigningKey, epoch: u32) -> BlindedKey {
+    let master_esk = ExpandedSecretKey::from(&master.to_bytes());
+    let esk = ExpandedSecretKey {
+        scalar: blind_scalar(&master.verifying_key(), epoch) * master_esk.scalar,
+        hash_prefix: kdf("I2PFS v1 mp prefix", &[&master_esk.hash_prefix, &epoch.to_le_bytes()]),
+    };
+    let public = VerifyingKey::from(&esk);
+    BlindedKey { esk, public }
+}
+
+impl BlindedKey {
+    pub fn sign(&self, msg: &[u8]) -> Signature {
+        raw_sign::<Sha512>(&self.esk, msg, &self.public)
+    }
+}
+```
+
+!!! warning "v1.0 draft erratum"
+    The v1.0 draft signed each epoch key with the master key (`pubkey_binding_proof`) and stored the root ACI in clear. DHT routers could not check the binding without the master key, so any node could overwrite a channel's record with a higher-`seq` record under its own epoch key: subscribers would reject it, but the real record was already gone. Every router storing the record could also read the root ACI. Key blinding lets routers verify ownership (`dht_key` is derived from `A_E`, which signs the record), and the value encryption hides the target. The record is also 41 bytes smaller.
 
 ---
 
-## Mutable Pointer Record Structure
+## MP_VALUE Record
+
+**218 bytes, fixed.**
 
 ```
-MP_VALUE record (binary, 183 bytes fixed):
-├── record_type          : 1 byte   = 0x03
-├── dht_key              : 32 bytes (MP_DHT_key for current epoch)
-├── epoch                : 8 bytes  uint64
-├── seq                  : 8 bytes  uint64  (monotonically increasing; higher seq wins)
-├── root_aci             : 38 bytes (current content ACI)
-├── timestamp            : 8 bytes  uint64 unix ms
-├── ttl                  : 4 bytes  uint32 seconds (max 172,800 = 48 h)
-├── epoch_pubkey         : 32 bytes (mp_epoch_pubkey for this epoch; for signature verification)
-├── pubkey_binding_proof : 64 bytes (Ed25519 sig of epoch_pubkey by mp_master_privkey)
-└── signature            : 32 bytes (Ed25519 sig by mp_epoch_privkey over all preceding fields)
+Offset  Size  Field          Description
+──────────────────────────────────────────────────────────────────────
+0       1     record_type    0x03
+1       1     version        0x01
+2       4     epoch          u32 long_epoch E
+6       32    dht_key        KDF("I2PFS v1 mp dht key", A_E ‖ E)
+38      32    blinded_pub    A_E
+70      8     seq            u64, strictly increasing per channel
+78      8     timestamp      u64, unix ms
+86      4     ttl            u32 s, ≤ 176,400
+90      12    nonce          random
+102     52    sealed_value   ChaCha20-Poly1305(KDF("I2PFS v1 mp value", A ‖ E), nonce,
+                                               aad = dht_key, root_aci[36])
+154     64    signature      Ed25519 by (a_E, prefix_E) over bytes 0..154
 ```
 
-The `pubkey_binding_proof` allows a subscriber who knows `mp_master_pubkey` to verify that the `epoch_pubkey` is legitimately derived from the master key, without the master key appearing in the DHT record itself.
+```rust
+pub fn build_mp_record(master: &SigningKey, epoch: u32, seq: u64, root: &Aci, now_ms: u64) -> [u8; 218] {
+    let bk = blind_secret(master, epoch);
+    let channel = master.verifying_key();
+    let value_key = kdf("I2PFS v1 mp value", &[channel.as_bytes(), &epoch.to_le_bytes()]);
+    let dk = mp_dht_key(&bk.public, epoch);
+    let mut nonce = [0u8; 12];
+    rand_core::OsRng.fill_bytes(&mut nonce);
+    let sealed = ChaCha20Poly1305::new(Key::from_slice(&value_key))
+        .encrypt(Nonce::from_slice(&nonce), Payload { msg: root.as_bytes(), aad: &dk })
+        .unwrap();
+
+    let mut r = [0u8; 218];
+    r[0] = 0x03;
+    r[1] = 0x01;
+    r[2..6].copy_from_slice(&epoch.to_le_bytes());
+    r[6..38].copy_from_slice(&dk);
+    r[38..70].copy_from_slice(bk.public.as_bytes());
+    r[70..78].copy_from_slice(&seq.to_le_bytes());
+    r[78..86].copy_from_slice(&now_ms.to_le_bytes());
+    r[86..90].copy_from_slice(&176_400u32.to_le_bytes());
+    r[90..102].copy_from_slice(&nonce);
+    r[102..154].copy_from_slice(&sealed);
+    let sig = bk.sign(&r[..154]);
+    r[154..].copy_from_slice(&sig.to_bytes());
+    r
+}
+
+pub fn mp_dht_key(blinded: &VerifyingKey, epoch: u32) -> [u8; 32] {
+    kdf("I2PFS v1 mp dht key", &[blinded.as_bytes(), &epoch.to_le_bytes()])
+}
+```
 
 ---
 
-## MP Resolution
+## Storage Rules (DHT routers)
 
-```python
-def RESOLVE_MP(mp_master_pubkey: bytes) -> ACI:
-
-    # Compute DHT key for current epoch
-    MP_DHT_key = BLAKE3(mp_master_pubkey || "I2PFS-MP-DHT" || uint64_le(current_epoch))
-
-    # Run DHT lookup
-    records = DHT.GET_VALUE(MP_DHT_key)
-
-    valid_records = []
-    for record in records:
-        # Check epoch (±1 for transition tolerance)
-        if abs(record.epoch - current_epoch) > 1:
-            continue
-        # Verify epoch_pubkey is legitimately bound to master pubkey
-        if not Ed25519_verify(mp_master_pubkey, record.epoch_pubkey, record.pubkey_binding_proof):
-            continue
-        # Verify record signature
-        if not Ed25519_verify(record.epoch_pubkey, record.all_preceding_fields, record.signature):
-            continue
-        valid_records.append(record)
-
-    # Last-writer-wins: return the ACI from the highest valid seq
-    best = max(valid_records, key=lambda r: r.seq)
-    return best.root_aci
+```rust
+/// Router-side check: needs no knowledge of the channel address.
+pub fn verify_mp_record(r: &[u8]) -> Option<(u32, [u8; 32], u64)> {
+    if r.len() != 218 || r[0] != 0x03 || r[1] != 0x01 {
+        return None;
+    }
+    let epoch = u32::from_le_bytes(r[2..6].try_into().ok()?);
+    let dk: [u8; 32] = r[6..38].try_into().ok()?;
+    let blinded = VerifyingKey::from_bytes(r[38..70].try_into().ok()?).ok()?;
+    if mp_dht_key(&blinded, epoch) != dk {
+        return None; // record not owned by the key that addresses it
+    }
+    let sig = Signature::from_bytes(r[154..].try_into().ok()?);
+    blinded.verify_strict(&r[..154], &sig).ok()?;
+    Some((epoch, dk, u64::from_le_bytes(r[70..78].try_into().ok()?)))
+}
 ```
 
-**Epoch transition handling:** During the 48-hour epoch change, both the old and new epoch's `MP_DHT_key` are valid. Resolvers SHOULD check both keys and merge results by `seq` number.
+A router accepting `PUT_MP` MUST additionally require:
+
+- `epoch ∈ {current, current + 1}` (else `EPOCH_MISMATCH`);
+- `ttl ≤ 176,400` and `timestamp` no more than 5 min in the future (else `INVALID_RECORD`);
+- `seq` strictly greater than the stored record's `seq` for the same `dht_key`, or no stored record (else `STALE`).
+
+A router keeps **one** record per `dht_key`, the one with the highest `seq`. Because `dht_key` is bound to the signing key, only the channel owner can produce a record that replaces it. Replaying an old record fails the `seq` check, which prevents rollback.
 
 ---
 
-## MP Update
+## Resolution
 
-```python
-def UPDATE_MP(mp_master_privkey: bytes, new_root_aci: ACI):
+```rust
+pub async fn resolve(dht: &Dht, channel: &VerifyingKey, now_s: u64) -> Option<(u64, Aci)> {
+    let e = long_epoch(now_s);
+    let mut best: Option<(u64, Aci)> = None;
+    // The current epoch, plus the previous one during the first hour of an epoch.
+    let epochs: &[u32] = if now_s % LONG_EPOCH_S < 3_600 { &[e, e - 1] } else { &[e] };
+    for &epoch in epochs {
+        let key = mp_dht_key(&blind_public(channel, epoch)?, epoch);
+        for raw in dht.get_mp(key).await {          // records from several routers
+            if let Some((seq, aci)) = open_mp_record(channel, &raw) {
+                if best.map_or(true, |(s, _)| seq > s) {
+                    best = Some((seq, aci));
+                }
+            }
+        }
+    }
+    best
+}
 
-    # Step 1: Fetch current MP to get latest seq
-    latest_seq = RESOLVE_MP(corresponding_pubkey).seq if exists else 0
-    new_seq = latest_seq + 1
-
-    # Step 2: Derive epoch keys
-    mp_epoch_privkey = derive_epoch_privkey(mp_master_privkey, current_epoch)
-    mp_epoch_pubkey  = corresponding_pubkey
-    pubkey_binding_proof = Ed25519_sign(mp_master_privkey, mp_epoch_pubkey)
-
-    # Step 3: Build and sign record
-    record = MP_VALUE(
-        dht_key              = MP_DHT_key(mp_master_pubkey, current_epoch),
-        epoch                = current_epoch,
-        seq                  = new_seq,
-        root_aci             = new_root_aci,
-        timestamp            = now_ms(),
-        ttl                  = 172800,
-        epoch_pubkey         = mp_epoch_pubkey,
-        pubkey_binding_proof = pubkey_binding_proof,
-        signature            = Ed25519_sign(mp_epoch_privkey, all_preceding_fields)
-    )
-
-    # Step 4: Publish to DHT
-    DHT.PUT_VALUE(MP_DHT_key, record)
-    # DHT nodes store update only if new_seq > stored_seq for same dht_key
+/// Subscriber: verify, check that the record belongs to *this* channel, decrypt.
+pub fn open_mp_record(channel: &VerifyingKey, r: &[u8]) -> Option<(u64, Aci)> {
+    let (epoch, dk, seq) = verify_mp_record(r)?;
+    if blind_public(channel, epoch)?.as_bytes() != &r[38..70] {
+        return None;
+    }
+    let value_key = kdf("I2PFS v1 mp value", &[channel.as_bytes(), &epoch.to_le_bytes()]);
+    let pt = ChaCha20Poly1305::new(Key::from_slice(&value_key))
+        .decrypt(Nonce::from_slice(&r[90..102]), Payload { msg: &r[102..154], aad: &dk })
+        .ok()?;
+    Some((seq, Aci::from_bytes(&pt).ok()?))
+}
 ```
 
-**Replay prevention:** Nodes MUST reject `PUT_VALUE` for a `dht_key` if the incoming `seq` ≤ stored `seq`. This prevents an attacker from rolling back content by replaying an old record.
+The `GET_MP` lookup does not stop at the first record it finds. It continues until two of the closest routers return the same highest `seq`, or until the k closest have been queried. A stale router therefore cannot hide a newer update on its own. Subscribers SHOULD cache `(channel, seq)` and never accept a lower `seq` than one they have already seen, even across epochs.
 
 ---
 
-## MP Anonymity Properties
+## Update and Republication
+
+```
+publish_pointer(channel_key, new_root_aci):
+    seq   ← max(last_local_seq + 1, now_unix_ms)       # monotonic without a network read
+    rec_E ← build_mp_record(channel_key, E, seq, new_root_aci)
+    PUT_MP(rec_E) to the 8 closest routers to rec_E.dht_key   (from a Client session)
+    if within 30 min of the next long_epoch boundary:
+        also PUT_MP(build_mp_record(channel_key, E + 1, seq, new_root_aci))
+```
+
+Using the current time in milliseconds as a lower bound for `seq` means a publisher does not need to resolve the pointer before updating it. It also behaves correctly across devices that share a channel key, as long as their clocks are roughly right.
+
+**Keeping a channel alive.** Records are stored under per-epoch keys, so they need re-publishing:
+
+| Who | What |
+|---|---|
+| Owner | Re-PUT the current record every `MP_REPUBLISH_H` (12 h) to cover DHT churn, and PUT a record for `E + 1` before each epoch boundary |
+| Owner, offline in advance | MAY sign records for future epochs ahead of time (blinded keys for any epoch are computable offline) and hand them to a helper node |
+| Any subscriber or helper | MAY re-PUT any valid record it has resolved. Records authenticate themselves, so re-publishing them requires no trust in the helper |
+
+A channel whose owner and helpers all go offline disappears within one long epoch plus one hour. The content it pointed to persists independently for as long as it has providers.
+
+---
+
+## Anonymity Properties
 
 | Property | Mechanism |
-|----------|-----------|
-| Publisher not in DHT record | DHT record contains only `epoch_pubkey` and `pubkey_binding_proof`; master privkey never on wire |
-| DHT key rotates per epoch | `MP_DHT_key[epoch]` changes every 48 h; multi-epoch observation required to link records |
-| MP updates are anonymous | Updates sent via Publisher SAM session, which has no linkage to DHT identity |
-| Content updates don't correlate | Each update points to a new root ACI with fresh encryption keys; content itself cannot be linked across updates |
+|---|---|
+| Channel address never on the wire | Only `A_E` appears in records; `A` is shared out of band |
+| Epochs unlinkable without `A` | Blinding factor depends on `A` and `E`; `A_E` values look independent |
+| Routers learn no target | Root ACI encrypted under a key derived from `A` |
+| Updates are not linked to the publisher's node | `PUT_MP` is sent from a fresh Client session; no node identity is involved |
+| Versions are not linked through content | Each version is a new publication with a fresh `content_root_key` |
+
+**Residual risk:** anyone who knows the channel address, which includes every subscriber, can follow the channel across epochs and observe *when* it updates. That is the purpose of a subscription. Channels meant to be private should share their address only with trusted subscribers.

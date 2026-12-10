@@ -4,200 +4,237 @@
 
 ## Architecture
 
-Content encryption in I2PFS uses a single per-chunk AEAD layer. There is no outer transport-layer envelope encryption — the BLAKE3 hash in each leaf ACI provides transport integrity, and the ChaCha20-Poly1305 AEAD provides confidentiality and tamper detection.
-
-**Encryption flow:**
+Content is protected by **one AEAD layer per chunk**, applied on the publishing node before anything is stored or sent. The transport layers (Noise inside AnonSwap, and I2P's own garlic encryption underneath) hide *which* blocks are exchanged. They are never relied on for content confidentiality.
 
 ```
-plaintext
-    │
-    ▼
-Split into 32 KB chunks
-    │
-    ▼  (for each chunk independently)
-Derive chunk_key[i] and chunk_nonce[i] from content_root_key
-    │
-    ▼
-ChaCha20-Poly1305-Seal(key, nonce, aad=root_aci‖chunk_index, plaintext_chunk)
-    │
-    ▼
-Encrypted chunk + AEAD tag → Leaf Chunk Block (I2CK)
-    │
-    ▼
-BLAKE3(ciphertext‖tag) → leaf_aci[i]
+plaintext ──► split into 32 KiB chunks
+                   │
+                   ▼   for each chunk i (independent, parallelizable)
+        key_i = KDF("I2PFS v1 chunk key", content_root_key ‖ u32 i)
+        leaf_i = ChaCha20-Poly1305-Seal(key_i, nonce = 0, aad = "", chunk_i)
+        aci_i  = ACI(RAW, BLAKE3(leaf_i))
+                   │
+                   ▼
+        index blocks (if > 768 chunks) ──► root block (+ wrapped ReadCaps)
+                   │
+                   ▼
+        root ACI = ACI(ROOT, BLAKE3(root block))
 ```
 
-This enables **streaming encryption**: chunks can be encrypted and sent while later chunks are still being read from disk. It also enables **incremental verification**: each chunk is verified independently without reconstructing the full file.
+There are no circular dependencies: chunk encryption depends only on the ReadCap and the chunk index. The ACIs are computed bottom-up from finished bytes.
+
+!!! warning "v1.0 draft erratum"
+    The v1.0 draft used `root_aci ‖ chunk_index` as chunk AAD while also defining the root ACI as a hash over the leaf ACIs, which were themselves hashes of the AAD-bound ciphertext. Neither value could be computed first. In v1.1 the chunk key is derived per index, which binds the chunk to both the file (`content_root_key`) and the position (`i`) without any AAD.
 
 ---
 
-## Content Encryption
+## Chunk Encryption
 
-```python
-def ENCRYPT_AND_CHUNK(plaintext_bytes: bytes, recipients: list) -> tuple:
+```rust
+use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use zeroize::Zeroize;
 
-    # Step 1: Generate secrets
-    content_root_key = CSPRNG(32)   # never transmitted; stored only in ReadCap
-    blind_factor     = CSPRNG(32)   # never transmitted; stored only in ReadCap
+fn chunk_cipher(cap: &ReadCap, index: u32) -> ChaCha20Poly1305 {
+    let mut key = kdf("I2PFS v1 chunk key", &[&cap.content_root_key, &index.to_le_bytes()]);
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
+    key.zeroize();
+    cipher
+}
 
-    # Step 2: Split plaintext into 32 KB chunks
-    chunks = split_into_chunks(plaintext_bytes, chunk_size=32768)
+/// Each chunk key encrypts exactly one message, so the all-zero nonce is safe.
+pub fn seal_chunk(cap: &ReadCap, index: u32, plaintext: &[u8]) -> Vec<u8> {
+    chunk_cipher(cap, index)
+        .encrypt(&Nonce::default(), plaintext)
+        .expect("chunk fits in memory")
+}
 
-    encrypted_chunks = []
-    leaf_acis        = []
-
-    # Step 3: Encrypt each chunk independently
-    for i, chunk in enumerate(chunks):
-        chunk_key   = HKDF_SHA256(content_root_key, "I2PFS-chunk-key", uint32_le(i), 32)
-        chunk_nonce = BLAKE3(content_root_key || "I2PFS-nonce" || uint32_le(i))[:12]
-        chunk_aad   = root_aci_bytes || uint32_le(i)   # computed after root_aci is known
-
-        ciphertext, tag = ChaCha20Poly1305_Seal(chunk_key, chunk_nonce, chunk_aad, chunk)
-
-        leaf_hash     = BLAKE3(ciphertext || tag)
-        leaf_aci[i]   = ACI(version=0x01, codec=0x0000, hash_algo=0x1E, content_hash=leaf_hash)
-        encrypted_chunks.append((ciphertext, tag))
-        leaf_acis.append(leaf_aci[i])
-
-    # Step 4: Compute root commitment
-    root_commitment = BLAKE3(leaf_acis[0] || leaf_acis[1] || ... || leaf_acis[N-1] || blind_factor)
-    root_aci = ACI(version=0x01, codec=0x0001, hash_algo=0x1E, content_hash=root_commitment)
-
-    # Step 5: Build ReadCap
-    readcap = ReadCap(
-        content_root_key = content_root_key,
-        blind_factor     = blind_factor,
-        version_tag      = b"I2PFSReadCap1"
-    )
-
-    # Step 6: Wrap ReadCap for each recipient
-    recipient_entries = []
-    for recipient_pubkey in recipients:
-        ek_pub, ek_priv = X25519_keygen()
-        shared_secret   = X25519(ek_priv, recipient_pubkey)
-        wrap_key        = HKDF_SHA256(shared_secret, ek_pub, "I2PFS-readcap-wrap" || root_aci_bytes, 32)
-        wrap_nonce      = CSPRNG(12)   # safe: wrap_key is single-use
-        wrapped_readcap, wrap_tag = ChaCha20Poly1305_Seal(wrap_key, wrap_nonce, root_aci_bytes, readcap_bytes)
-
-        # 32 + 12 + 76 + 16 = 136 bytes per recipient entry
-        recipient_entries.append(ek_pub || wrap_nonce || wrapped_readcap || wrap_tag)
-
-    # Step 7: Build root block
-    recipient_header = uint16_le(len(recipients)) || join(recipient_entries)
-    root_block = RootDAGBlock(
-        total_size       = len(plaintext_bytes),
-        chunk_count      = len(chunks),
-        chunk_size       = 32768,
-        recip_count      = len(recipients),
-        recipient_header = recipient_header,
-        chunk_table      = leaf_acis
-    )
-
-    return root_aci, root_block, encrypted_chunks
-    # Note: ReadCap is NOT returned directly — it is embedded in root_block.recipient_header
-    # The publisher accesses their own content by decrypting their own recipient entry
+pub fn open_chunk(cap: &ReadCap, index: u32, leaf: &[u8]) -> Option<Vec<u8>> {
+    chunk_cipher(cap, index).decrypt(&Nonce::default(), leaf).ok()
+}
 ```
+
+What this binding prevents:
+
+| Attack | Why it fails |
+|---|---|
+| Swapping two leaves of the same file | Leaf *j* placed at position *i* is opened with `key_i` and the tag fails |
+| Splicing a leaf from another publication | Different `content_root_key`, so the tag fails |
+| Modifying ciphertext | The BLAKE3 check against the ACI fails first; the tag would fail anyway |
+| Truncating or extending the file | `chunk_count` and the link list are covered by the root ACI |
 
 ---
 
-## Chunk AAD Binding
+## Building a Publication
 
-The AAD (Additional Authenticated Data) for each chunk encryption is:
+```rust
+pub struct Published {
+    pub root_aci: Aci,
+    pub readcap: ReadCap,
+    pub blocks: Vec<(Aci, Vec<u8>)>, // every block, root last
+}
 
-```python
-chunk_aad[i] = root_aci_bytes || uint32_le(i)
+pub fn build_dag(plaintext: &[u8], recipients: &[x25519_dalek::PublicKey]) -> Published {
+    assert!(recipients.len() <= MAX_RECIPIENTS);
+    let cap = ReadCap::generate();
+    let entries: Vec<_> = recipients.iter().map(|r| wrap_readcap(&cap, r)).collect();
+    let total_size = plaintext.len() as u64;
+    let mut blocks = Vec::new();
+
+    // Inline: the whole content fits in one chunk.
+    if plaintext.len() <= CHUNK_SIZE {
+        let body = seal_chunk(&cap, 0, plaintext);
+        let root = encode_root(FLAG_INLINE, 0, total_size, 1, &entries, &body);
+        let root_aci = Aci::for_block(Codec::Root, &root);
+        blocks.push((root_aci, root));
+        return Published { root_aci, readcap: cap, blocks };
+    }
+
+    // Leaves.
+    let mut level: Vec<Aci> = plaintext
+        .chunks(CHUNK_SIZE)
+        .enumerate()
+        .map(|(i, chunk)| {
+            let leaf = seal_chunk(&cap, i as u32, chunk);
+            let aci = Aci::for_block(Codec::Raw, &leaf);
+            blocks.push((aci, leaf));
+            aci
+        })
+        .collect();
+    let chunk_count = level.len() as u32;
+
+    // Index levels until the root can hold all links.
+    let mut depth = 0u8;
+    while level.len() > MAX_LINKS {
+        depth += 1;
+        level = level
+            .chunks(MAX_LINKS)
+            .map(|links| {
+                let ix = encode_index(depth, links);
+                let aci = Aci::for_block(Codec::Index, &ix);
+                blocks.push((aci, ix));
+                aci
+            })
+            .collect();
+    }
+    assert!(depth <= MAX_DEPTH, "content exceeds 13.5 TiB");
+
+    let body: Vec<u8> = level.iter().flat_map(|a| *a.as_bytes()).collect();
+    let root = encode_root(0, depth, total_size, chunk_count, &entries, &body);
+    let root_aci = Aci::for_block(Codec::Root, &root);
+    blocks.push((root_aci, root));
+    Published { root_aci, readcap: cap, blocks }
+}
 ```
 
-This binding prevents two attacks:
+`encode_root` and `encode_index` write the layouts defined in [Data Model](data-model.md). A streaming implementation processes chunks as they are read from disk. It needs only the current level's ACIs in memory (36 bytes per chunk), never the whole file.
 
-1. **Cross-file substitution:** A chunk intended for file A cannot be passed off as part of file B — the root ACI in the AAD won't match.
-2. **Position swapping:** A chunk from position 5 cannot be passed off as position 3 — the chunk index in the AAD won't match. The AEAD tag fails immediately.
+`put()` returns **both** the root ACI and the ReadCap. The caller decides how to distribute the ReadCap: wrapped to recipients (as above), out of band in an access link, or both. A publication with zero recipients is valid; its ReadCap then exists only where the caller puts it.
 
 ---
 
-## Content Decryption
+## Recipient Wrapping
 
-```python
-def RETRIEVE_AND_DECRYPT(root_aci: ACI, root_block: RootDAGBlock,
-                          leaf_blocks: list, recipient_privkey: bytes) -> bytes:
+A recipient is identified by a long-term **X25519 recipient key** (`i2pfsrk:…`). It is a user key, not a node key, and it never appears on the wire. Each recipient entry is an ECIES-style single-shot encryption of the ReadCap:
 
-    # Step 1: Verify root block against ACI
-    # (done before this call; BLAKE3(root_block.payload) == root_aci.content_hash)
-
-    # Step 2: Parse recipient header
-    recipient_entries = parse_recipient_header(root_block.recipient_header)
-
-    # Step 3: Find and decrypt ReadCap
-    readcap = None
-    for entry in recipient_entries:
-        ek_pub, wrap_nonce, wrapped_readcap = parse_entry(entry)  # 32, 12, 92 bytes
-        shared_secret = X25519(recipient_privkey, ek_pub)
-        wrap_key      = HKDF_SHA256(shared_secret, ek_pub, "I2PFS-readcap-wrap" || root_aci_bytes, 32)
-        try:
-            readcap_bytes = ChaCha20Poly1305_Open(wrap_key, wrap_nonce, root_aci_bytes, wrapped_readcap)
-            readcap = parse_readcap(readcap_bytes)
-            break
-        except AEADAuthFail:
-            continue  # not our entry; try next
-
-    if readcap is None:
-        raise DecryptionFailed("not a recipient")
-
-    # Step 4: Verify version tag
-    assert readcap.version_tag == b"I2PFSReadCap1"
-
-    # Step 5: Verify root block commitment
-    expected_commitment = BLAKE3(
-        root_block.chunk_table[0] || ... || root_block.chunk_table[N-1] || readcap.blind_factor
-    )
-    assert expected_commitment == root_aci.content_hash, "INTEGRITY_FAILED"
-
-    # Step 6: Decrypt each leaf chunk (in parallel)
-    plaintext_chunks = []
-    for i, (ciphertext, tag) in enumerate(leaf_blocks):
-        # Verify ciphertext integrity
-        actual_hash = BLAKE3(ciphertext || tag)
-        assert actual_hash == root_block.chunk_table[i].content_hash, "CHUNK_INTEGRITY_FAILED"
-
-        # Derive decryption parameters
-        chunk_key   = HKDF_SHA256(readcap.content_root_key, "I2PFS-chunk-key", uint32_le(i), 32)
-        chunk_nonce = BLAKE3(readcap.content_root_key || "I2PFS-nonce" || uint32_le(i))[:12]
-        chunk_aad   = root_aci_bytes || uint32_le(i)
-
-        # Decrypt and verify AEAD tag
-        plaintext_chunk = ChaCha20Poly1305_Open(chunk_key, chunk_nonce, chunk_aad, ciphertext || tag)
-        plaintext_chunks.append(plaintext_chunk)
-        # Update resume checkpoint bitmap[i] = 1
-
-    # Step 7: Reassemble
-    plaintext = join(plaintext_chunks)
-    return plaintext[:root_block.total_size]   # truncate padding in last chunk
 ```
+ek            ← fresh X25519 key pair
+shared        = X25519(ek.secret, recipient_pub)          (reject if all-zero)
+wrap_key      = KDF("I2PFS v1 readcap wrap", shared ‖ ek_pub ‖ recipient_pub)
+entry         = ek_pub ‖ ChaCha20-Poly1305(wrap_key, nonce = 0, aad = "", ReadCap)
+              = 32 + 36 + 16 = 84 bytes
+```
+
+```rust
+use x25519_dalek::{EphemeralSecret, PublicKey, StaticSecret};
+
+pub const RECIPIENT_ENTRY_LEN: usize = 84;
+
+fn wrap_cipher(shared: &[u8; 32], ek_pub: &PublicKey, recipient: &PublicKey) -> ChaCha20Poly1305 {
+    let key = kdf("I2PFS v1 readcap wrap", &[shared, ek_pub.as_bytes(), recipient.as_bytes()]);
+    ChaCha20Poly1305::new(Key::from_slice(&key))
+}
+
+pub fn wrap_readcap(cap: &ReadCap, recipient: &PublicKey) -> [u8; RECIPIENT_ENTRY_LEN] {
+    let ek = EphemeralSecret::random_from_rng(rand_core::OsRng);
+    let ek_pub = PublicKey::from(&ek);
+    let shared = ek.diffie_hellman(recipient);
+    let ct = wrap_cipher(shared.as_bytes(), &ek_pub, recipient)
+        .encrypt(&Nonce::default(), cap.to_bytes().as_slice())
+        .unwrap();
+    let mut entry = [0u8; RECIPIENT_ENTRY_LEN];
+    entry[..32].copy_from_slice(ek_pub.as_bytes());
+    entry[32..].copy_from_slice(&ct);
+    entry
+}
+
+pub fn unwrap_readcap(entry: &[u8], sk: &StaticSecret) -> Option<ReadCap> {
+    let ek_pub = PublicKey::from(<[u8; 32]>::try_from(&entry[..32]).ok()?);
+    let shared = sk.diffie_hellman(&ek_pub);
+    if !shared.was_contributory() {
+        return None; // small-order ephemeral key
+    }
+    let pt = wrap_cipher(shared.as_bytes(), &ek_pub, &PublicKey::from(sk))
+        .decrypt(&Nonce::default(), &entry[32..])
+        .ok()?;
+    ReadCap::from_bytes(&pt)
+}
+```
+
+Putting `recipient_pub` into the KDF binds each entry to its intended recipient, following the usual ECIES/HPKE practice. Wrapping uses no AAD, because the root ACI already covers the entries. Transplanting an entry into a different root block produces a different root ACI.
+
+### Recipient privacy
+
+- Entries carry no recipient identifier. A recipient finds its entry by trial decryption, which costs one X25519 operation per entry (≤ 64 per root, well under 10 ms).
+- `recip_count` is visible to anyone holding the root block. Publishers SHOULD pad the entry count up to the next value in **{1, 2, 4, 8, 16, 32, 64}**, using dummy entries.
+- A dummy entry MUST be a genuine wrap (fresh ephemeral key, real AEAD output) of a random 36-byte value to a random throwaway X25519 key. Random bytes alone are not enough: real X25519 public keys are distinguishable from uniform 32-byte strings.
+- Entry order MUST be shuffled, so that position reveals nothing about the order in which recipients were added.
 
 ---
 
-## Multi-Recipient Sharing
+## Retrieval and Decryption
 
-Multiple recipients are supported by adding additional entries to `recipient_header`:
+```rust
+#[derive(Debug, thiserror::Error)]
+pub enum FetchError {
+    #[error("block does not match its ACI")]
+    AciMismatch,
+    #[error("chunk failed authentication")]
+    DecryptionFailed,
+}
 
-- Each entry is exactly **136 bytes**: `ek_pub(32) + wrap_nonce(12) + wrapped_readcap(76+16=92)`
-- All entries are indistinguishable in size and structure to non-holders
-- A holder iterates all entries until their decryption succeeds
-- Non-recipients can see `recip_count` (how many recipients exist) but cannot determine their identities
+pub fn find_readcap(root: &RootView<'_>, sk: &StaticSecret) -> Option<ReadCap> {
+    // Try every entry, even after a match, so timing does not reveal our position.
+    let mut found = None;
+    for entry in root.recipients.chunks(RECIPIENT_ENTRY_LEN) {
+        if let Some(cap) = unwrap_readcap(entry, sk) {
+            found.get_or_insert(cap);
+        }
+    }
+    found
+}
 
-**Recipient count privacy:** Publishers who wish to conceal the number of recipients MAY add dummy entries encrypted to randomly generated keys (not corresponding to any real recipient). Consumers iterate all entries regardless and try each.
+pub fn decrypt_leaf(cap: &ReadCap, index: u32, leaf: &[u8], aci: &Aci) -> Result<Vec<u8>, FetchError> {
+    if !aci.verify(leaf) {
+        return Err(FetchError::AciMismatch); // bad provider: retry elsewhere
+    }
+    open_chunk(cap, index, leaf).ok_or(FetchError::DecryptionFailed) // bad root: fatal
+}
+```
+
+Consumer procedure:
+
+1. Fetch the root block and verify it against the root ACI.
+2. Obtain the ReadCap: either from the link fragment, or with `find_readcap` and the user's recipient key. If neither works, fail with `NOT_A_RECIPIENT`.
+3. If `INLINE`, decrypt the body as chunk 0 and finish.
+4. Otherwise walk the index levels, verifying each index block, until the list of leaf ACIs is complete.
+5. Fetch leaves in a pipeline (see [AnonSwap](anonswap.md)), verifying and decrypting each one, and write chunk *i* at offset `i × 32768`.
+6. Check that the output length equals `total_size`.
+
+Leaves decrypt independently and may complete in any order. Implementations SHOULD write each chunk to its final file offset (`pwrite`) and should not buffer the whole file in memory.
 
 ---
 
-## Recipient Header Structure
+## Size Disclosure
 
-```
-recipient_header:
-├── count     : 2 bytes  uint16, number of entries (including any dummy entries)
-└── entries[] : count × 136 bytes
-    each entry:
-    ├── ek_pub        : 32 bytes  ephemeral X25519 public key
-    ├── wrap_nonce    : 12 bytes  random nonce for ReadCap wrapping
-    └── wrapped_readcap: 92 bytes  (76-byte ReadCap + 16-byte Poly1305 tag)
-                         encrypted with ChaCha20-Poly1305(wrap_key, wrap_nonce, aad=root_aci)
-```
+The root block shows `total_size` to everyone holding the root ACI, including every provider. Publishers that need to hide exact sizes MAY pad the plaintext before encryption, using any self-delimiting container format, to the next multiple of a coarse bucket such as 1 MiB. I2PFS does not define a padding format; padding is an application-level choice.

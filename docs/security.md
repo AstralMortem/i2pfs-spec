@@ -2,124 +2,152 @@
 
 ---
 
-## Adversary Model
+## Assets
 
-I2PFS is designed to provide security against the following adversary capabilities:
-
-| Capability | Description |
-|-----------|-------------|
-| **Global passive adversary (GPA)** | Can observe all I2P network traffic metadata (timing, sizes, source/destination at I2P overlay level) but cannot decrypt I2P garlic-encrypted message content |
-| **Active network adversary** | Can inject, replay, delay, or selectively drop I2P messages; cannot break ChaCha20-Poly1305 AEAD |
-| **Sybil adversary** | Can operate up to 10% of DHT nodes; cannot generate I2P Destinations with specific DHT IDs without solving computational proof-of-work |
-| **Malicious DHT node** | A DHT participant who stores false records, returns incorrect routing information, or attempts to correlate queries with identities |
-| **Malicious provider** | A content provider who receives block requests and attempts to fingerprint or deanonymize the requesting consumer |
-| **Malicious consumer** | A consumer who makes block requests and attempts to identify the publisher or other consumers of the same content |
-| **Colluding nodes** | Up to K=20% of the network may collude |
+| Asset | Protected property |
+|---|---|
+| Content plaintext | Confidentiality, integrity |
+| Who published a given content | Anonymity |
+| Who retrieved a given content | Anonymity |
+| Which content a given node serves | Unlinkability to the node's other identities |
+| Mutable Pointer targets and history | Confidentiality against non-subscribers; rollback resistance |
+| Node long-term secret | Confidentiality, including against seizure of a powered-off device |
 
 ---
+
+## Adversary Model
+
+| Adversary | Capabilities | Limits |
+|---|---|---|
+| **Global passive adversary (GPA)** | Observes timing and volume of all I2P traffic between routers | Cannot break I2P garlic encryption or the primitives used here |
+| **Active network adversary** | Delays, drops, replays or injects I2P messages; runs I2P routers, including floodfills | Same cryptographic limits |
+| **Sybil adversary** | Operates up to ~10 % of DHT nodes; pays the PoW cost per identity | Cannot forge certificates or records of other nodes |
+| **Malicious DHT router** | Drops, withholds or returns stale records; logs requests | Cannot open locators or MP values without the ACI / channel address |
+| **Malicious provider** | Serves wrong data, withholds data, logs sessions, times responses | Cannot forge blocks for an ACI; sees no consumer identity |
+| **Malicious consumer** | Knows ACIs; probes providers; tries to identify publishers | Cannot learn anything beyond what any ACI holder learns |
+| **Colluding coalition** | Any combination of the above, up to ~20 % of the network | |
 
 ## Out of Scope
 
-I2PFS does **not** protect against:
-
-- An adversary who controls the user's machine (software, OS, hardware)
-- Long-term statistical traffic analysis requiring months of sustained observation of a single user
-- Physical seizure and forensic analysis of a running node (mitigated by in-memory key handling but not fully preventable)
-- Quantum adversaries (post-quantum migration path defined in [Cryptography](cryptography.md#post-quantum-migration-path))
-
----
-
-## Content Integrity Attacks
-
-| Attack | How it works | Mitigation | Residual risk |
-|--------|-------------|------------|---------------|
-| **Block substitution** | Provider sends a different block for a given ACI | BLAKE3 verification before accept: `BLAKE3(received) == ACI.content_hash` | None — invalid blocks always detected |
-| **Chunk position swap** | Shuffle encrypted chunks within a file | Per-chunk AAD binds chunk to `(root_aci, chunk_index)`; AEAD tag fails for wrong position | None |
-| **Partial delivery** | Provider sends fewer chunks than claimed | Root block commitment includes all leaf ACIs via BLAKE3; missing chunks detected | Consumer must retry; denial-of-service if all providers are malicious |
-| **DHT PROVIDER record poisoning** | Sybil node publishes false PROVIDER records | Records are signed with DHT Signing Key; invalid signatures rejected; `fail_count` incremented | Sybil nodes can suppress content discovery if >50% of nearest-k nodes are adversarial |
-| **ACI forgery** | Publish a different block under the same ACI | BLAKE3 collision resistance; second-preimage resistance makes forged binding infeasible | None |
-| **Root commitment attack** | Modify chunk table in root block | Root block's `content_hash` is BLAKE3(encrypted root payload), verifiable via ACI | None |
-| **Rollback attack on MPs** | Replay an old MP_VALUE to revert content | Monotonic `seq` field; nodes reject updates with `seq` ≤ stored `seq` | Network partition: old seq may persist on nodes that never received the new update |
-| **Chosen-ciphertext attack** | Modify encrypted block, observe decryption behavior | ChaCha20-Poly1305 rejects modified ciphertext; no decryption oracle exposed | None |
+- Compromise of the user's own machine (OS, hardware, the I2P router itself).
+- Long-term intersection attacks: a GPA that correlates a user's online periods with content availability over weeks or months.
+- Forensic analysis of a **running** node's memory. Keys are zeroized after use and the data at rest is encrypted, but a live system cannot be fully protected.
+- Quantum adversaries (see the [post-quantum migration path](cryptography.md#post-quantum-migration-path)).
+- Content-level metadata inside files (EXIF, document authors). Users must strip it themselves.
 
 ---
 
-## Publisher Anonymity Attacks
+## Content Integrity
 
 | Attack | Mitigation | Residual risk |
-|--------|-----------|---------------|
-| **ACI preimage to find publisher** | ACI commits to ciphertext; blind_factor in ReadCap makes plaintext preimage infeasible | If ReadCap leaks, content attributable but publisher still not identified |
-| **DHT insert timing correlation** | Random jitter 0–300 s on publication; pre-warmed tunnel pools hide connection-to-publish timing | Statistical correlation over many publications is possible for a GPA |
-| **Replica selection fingerprinting** | ±15% random score jitter in `SELECT_REPLICAS` | Probabilistic inference with large observation set |
-| **Long-term DHT routing correlation** | DHT_ID rotation every 48 h; DHT_ID independent of I2P Destination | Long-term adversary can correlate by routing behavior pattern |
-| **PROVIDER record → node identity** | Blinded provider tokens; requires additional NetDB resolution step | Multi-step correlation attack requiring both DHT and NetDB observation |
+|---|---|---|
+| Provider serves a different block | Every block is checked against `BLAKE3(block) == aci.content_hash` before use | None |
+| Swap or splice leaves | Per-index chunk keys from a per-publication root key; AEAD fails | None |
+| Tamper with the root (recipients, links, size) | The root ACI covers all root bytes | None |
+| Truncate or extend content | `chunk_count` and `total_size` in the root; consumer checks the leaf count and the final length | None |
+| Malicious publisher wraps the wrong ReadCap | AEAD fails on the first chunk → `DECRYPTION_FAILED` | The content is unusable; attributable only to the root's publisher |
+| Fake PROVIDER records | Without the ACI: locator AEAD fails and the record is dropped. With the ACI: the fake provider can only fail to serve | DoS if attackers occupy most of the 8 closest DHT positions for an epoch |
+| MP overwrite by a non-owner | `dht_key` bound to the blinded key that must sign the record | None |
+| MP rollback (replay of an old record) | Routers keep the highest `seq`; subscribers never accept a lower `seq` than one already seen | A partitioned router may serve an old record to a new subscriber; lookups require agreement from 2 routers |
+| Decompression or parser bombs | No compression; fixed formats; hard size limits checked before parsing | None |
 
 ---
 
-## Consumer Anonymity Attacks
+## Publisher Anonymity
 
 | Attack | Mitigation | Residual risk |
-|--------|-----------|---------------|
-| **Block request correlation across sessions** | Per-retrieval Client SAM session rotation; per-session ephemeral IDs | Single-session: provider sees one anonymous session only |
-| **Tunnel fingerprinting** | Lease Set rotation every 5 minutes; blinded Lease Set keys | Lease Set metadata observable by I2P floodfill nodes |
-| **Provider logging of retrieval history** | Session ephemeral keys; provider cannot link two retrievals | Provider can log that one (unknown) client requested specific blocks in one session |
-| **Timing correlation of lookup + download** | Random jitter (0–5 s) between DHT lookup completion and first WANT_BLOCK | Reduces but does not eliminate timing correlation for a GPA |
-| **Want-list broadcast deanonymization** | No broadcast; all WANT_BLOCK sent unicast to DHT-discovered providers only | Provider learns which blocks are requested in the current anonymous session |
+|---|---|---|
+| Find the first provider of new content | Seeding runs from a single-use Seed Destination that is never announced; the publisher's Provider does not serve the content for ≥ 1 epoch | A malicious replica learns the Seed Destination, which is single-use |
+| Correlate "user saved" with "offers sent" | 0–300 s jitter; offers from a pre-built Client session | A GPA watching both ends over many publications |
+| Correlate offers with first announcement | Replicas wait 0–30 min before announcing | Same |
+| Link a publisher's DHT identity to publications | Offers and announcements are sent only from Client sessions; routers reject certified content RPCs | None at the protocol level |
+| Fingerprint by candidate choice | ±15 % scoring jitter; one candidate per bucket at most | A long-term observer of many publications from one node may infer its routing table |
+| Plaintext preimage (guess the file, compute its ACI) | Fresh `content_root_key` per publication makes ACIs unpredictable | None |
+
+## Consumer Anonymity
+
+| Attack | Mitigation | Residual risk |
+|---|---|---|
+| Provider links two retrievals | New Client Destination per operation; no static Noise key; no session IDs carried across sessions | Fetch-pattern fingerprinting (same file, same time of day) |
+| DHT router links a lookup to a node | Lookups from Client sessions without certificates; no routing-table insertion | A router learns that an anonymous party looked up a `dht_key` |
+| NetDB reveals Client Destinations | Client LeaseSets are never published | None |
+| Timing link between lookup and fetch | 0–2 s jitter; fetch spread across up to 3 providers | Reduced, not eliminated, against a GPA |
+| Provider probing ("does node X hold Y?") | PSK from the ACI; the provider answers only for roots it announces; unknown keys get silence | An ACI holder can confirm that an announced provider holds that content, which is the purpose of announcing |
+| Cross-content probing in one session | Sessions are restricted to the DAG named in HELLO | None |
+
+## Provider and Node Unlinkability
+
+| Attack | Mitigation | Residual risk |
+|---|---|---|
+| Group all records from one provider | Per-(period, content) signer keys; encrypted locators | An adversary that already knows many ACIs can group them by provider within one 24 h period |
+| Link Provider and DHT identities | Different Destinations; replicas fetch through Client sessions; offers accepted by the DHT identity never name the Provider Destination | Timing: an offer accepted at the DHT Destination and an announcement 0–30 min later. Mitigated by the random delay; a publisher who sends offers can try this |
+| Enumerate providers through floodfills | Encrypted LeaseSets | None |
+
+---
+
+## Denial of Service
+
+| Attack | Mitigation |
+|---|---|
+| Handshake flood against a provider | Silent close on unknown `dht_key` (a table lookup, no crypto); only peers with the ACI reach the DH; max 32 sessions |
+| WANT flood | Max 8 outstanding per session; `BUSY` beyond that; upload quota |
+| DHT record flood | Max 32 records per key, oldest evicted first; 16 `ADD_PROVIDER` per minute per Destination; records must have current timestamps |
+| Offer flood | ≤ 20 accepted offers per hour; quota share for offer-accepted content; offers need only a single reply |
+| Storage exhaustion by replicas | Pull-only: a node fetches only what it accepted, within quota |
+| Sybil eclipse of a key | PoW IDs, 6 h key rotation, 8-way storage, verified routing admission |
 
 ---
 
 ## Cryptographic Agility and Upgrades
 
-All wire-format objects include version fields enabling future cryptographic algorithm migration:
+Every wire object begins with a version byte, and blocks and ReadCaps also carry a `suite` byte.
 
-**Upgrade path:**
+1. **Proposal.** New suites and record versions are specified and published with test vectors. They need at least 6 months of public review before activation.
+2. **Dual support.** A minor version that adds suite `0x02` MUST still read and serve suite `0x01` objects. Publishers choose the suite. Providers store and serve blocks regardless of suite, because the ACI hash algorithm is independent of the content suite.
+3. **Deprecation.** Support for an old suite may be dropped by a major version, after at least 12 months, and only when less than 5 % of observed PROVIDER records still use it.
 
-1. **Proposal phase:** New algorithm identifiers registered in the I2PFS Crypto Registry (published on I2P eepSites). New algorithms require at least 6 months of review before production activation.
-2. **Dual-support phase:** A new minor version MUST support both old and new algorithms. Nodes MUST store and serve blocks under both old-version and new-version ACIs if both exist.
-3. **Deprecation phase:** Old algorithm support removed after at least 12 months and when <5% of the network still uses the old version.
-
-Nodes MUST support all minor versions within their major version. A major version bump indicates a breaking protocol change; old-major-version nodes cannot exchange content with new-major-version nodes.
+Nodes MUST support every minor version within their major version. Different major versions do not interoperate; they MUST use different Noise prologues (`"I2PFS-AnonSwap-v2"`) and different KDF contexts (`"I2PFS v2 …"`), so cross-version confusion fails closed.
 
 ---
 
 ## Security Audit Requirements
 
-Before any production deployment, implementations MUST undergo:
+Before production deployment, an implementation MUST undergo:
 
-**Cryptographic review:**
+**Cryptographic review**
 
-- External review of Noise_IKpsk2 handshake implementation, including PSK derivation and prologue
-- Audit of per-chunk key and nonce derivation for uniqueness guarantees
-- Review of ReadCap wrapping for IND-CCA2 security properties
-- Verification of constant-time execution for all X25519, Ed25519, and AEAD operations
+- Noise `NKpsk0` integration: prologue binding of HELLO, PSK derivation, Rekey synchronization.
+- Per-index chunk keys with fixed nonces: uniqueness argument, ReadCap single-use enforcement.
+- ReadCap wrapping (ECIES construction, small-order checks).
+- Ed25519 key blinding: scalar handling, nonce-prefix derivation, strict verification.
+- Constant-time behaviour of all secret-dependent code.
 
-**Protocol review:**
+**Protocol review**
 
-- Formal review of the session anonymity model (session ID freshness, Client SAM rotation)
-- Analysis of the PROVIDER token blinding scheme for unlinkability
-- Review of MP epoch blinding for long-term tracking resistance
+- The separation rules: which session sends which message, and routers rejecting certified content RPCs.
+- Unlinkability of PROVIDER records and MP records across epochs.
+- Seed lifecycle and the timing of replica announcements.
 
-**Implementation review:**
+**Implementation review**
 
-- Fuzzing of all binary deserialization paths (root DAG block, leaf chunk block, AnonSwap frames, DHT records)
-- Memory safety audit for all key material handling and zeroing on shutdown
-- Review of CSPRNG seeding and entropy pool initialization
+- Fuzzing of every parser: I2DG, I2IX, records, DHT messages, HELLO, frames, links, `node.key`.
+- Memory safety and zeroization of secrets (`node_secret`, ReadCaps, Noise states, period keys).
+- CSPRNG use; no secrets in logs, file names or database keys.
 
 ---
 
 ## Mandatory Test Vectors
 
-All implementations MUST pass the following test vectors before production deployment:
+Implementations MUST reproduce, byte for byte, the vectors in `I2PFS-testvectors-v1.1.json` (published on the I2P eepSite) for:
 
-1. **ACI computation:** Given `ciphertext_bytes`, verify `ACI.content_hash == BLAKE3(ciphertext_bytes)`
-2. **Per-chunk key derivation:** Given `content_root_key` and `chunk_index`, verify `chunk_key` and `chunk_nonce`
-3. **ReadCap wrapping/unwrapping:** Round-trip encrypt/decrypt with known recipient keypair
-4. **Root block commitment:** Given `leaf_acis[]` and `blind_factor`, verify root commitment
-5. **DHT key derivation:** Given ACI and epoch number, verify `DHT_key`
-6. **Noise_IKpsk2 handshake:** Interoperation test with reference implementation at known PSK and key inputs
-7. **PROVIDER record signing/verification:** Sign with DHT Signing Key; verify rejection of invalid signatures
-8. **Mutable Pointer epoch blinding:** Given `mp_master_privkey` and epoch, verify `MP_DHT_key` and epoch subkey
-9. **Symmetric ratchet:** Given session keys at message 1,000, verify post-ratchet keys
-10. **Block bitmap checkpoint:** Write checkpoint; simulate crash; resume; verify only missing blocks re-fetched
-
-Test vectors are published as `I2PFS-testvectors-v1.json` on the I2P eepSite.
+1. `kdf` / `kdf64` for every context in the [KDF table](types-constants.md#kdf-contexts).
+2. ACI of a given block (RAW, ROOT, INDEX).
+3. `seal_chunk` for given `content_root_key`, index and plaintext, including the empty chunk.
+4. `wrap_readcap` with a fixed ephemeral key, and its unwrap; rejection of a small-order `ek_pub`.
+5. `build_dag` for sizes 0, 1, 32,768, 32,769, and 768 × 32,768 + 1 bytes (first depth-1 case), with a fixed ReadCap and no recipients.
+6. `dht_key`, locator sealing with a fixed nonce, PROVIDER record signing with a fixed seed.
+7. DHT ID derivation and PoW check for a given `dht_pub`, epoch and nonce.
+8. MP key blinding (`A_E`, `a_E`, `prefix_E`), a full MP_VALUE record with a fixed nonce, and its verification.
+9. Noise `NKpsk0` handshake with fixed ephemeral keys, a HELLO, a PSK and a 0-RTT payload; then transport messages across a Rekey boundary.
+10. Frame encoding and decoding, including every malformed case listed in [Types](types-constants.md#frame-registry).
+11. Checkpoint resume: given a bitmap, the exact set of chunk indices that must be requested.

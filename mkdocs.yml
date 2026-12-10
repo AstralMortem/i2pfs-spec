@@ -1,5 +1,5 @@
 site_name: I2PFS — Anonymous Distributed File System
-site_description: Technical Specification v1.0 for the I2P-native anonymous distributed file system
+site_description: Technical Specification v1.1 for the I2P-native anonymous distributed file system
 site_author: I2PFS Contributors
 repo_url: https://github.com/AstralMortem/i2pfs-spec
 repo_name: i2pfs-spec
@@ -69,40 +69,36 @@ markdown_extensions:
       toc_depth: 3
 
 extra:
-  version:
-    provider: mike
   social:
     - icon: fontawesome/brands/github
       link: https://github.com/AstralMortem
 
 nav:
   - Home: index.md
-  - "Layer 1 — Network":
+  - Foundations:
     - "I2P Network Constraints": network-constraints.md
-  - "Layer 2 — Architecture":
     - "System Architecture": architecture.md
     - "Node Identity & Anonymity": identity-anonymity.md
-  - "Layer 3 — Cryptography":
+  - Cryptography:
     - "Cryptographic Foundations": cryptography.md
     - "ACI & Capability Model": aci-capability.md
     - "End-to-End Encryption": encryption.md
-  - "Layer 4 — Data Model":
+  - Content:
     - "Data Model & Chunking": data-model.md
-  - "Layer 5 — Routing":
-    - "Distributed Hash Table": dht.md
-  - "Layer 6 — Block Exchange":
-    - "AnonSwap Protocol": anonswap.md
-  - "Layer 7 — Storage":
-    - "Replication & Fault Tolerance": replication.md
     - "Mutable Content & Naming": mutable-content.md
-  - "Layer 8 — Transport Optimization":
+  - Network:
+    - "Distributed Hash Table": dht.md
+    - "AnonSwap Protocol": anonswap.md
+    - "Replication & Fault Tolerance": replication.md
+  - Performance:
     - "Latency Optimization": latency.md
     - "Bandwidth & QoS": bandwidth-qos.md
-  - "Flows":
+  - Flows:
     - "Publish & Retrieve Flows": flows.md
-  - "Security":
+  - Security:
     - "Threat Model": security.md
-  - "Implementation":
+  - Implementation:
     - "Implementation Guide": implementation.md
-  - "Reference":
+  - Reference:
     - "Types, Constants & Wire Formats": types-constants.md
+    - "Revision History": changelog.md

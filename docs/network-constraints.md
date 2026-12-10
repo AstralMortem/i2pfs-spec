@@ -1,88 +1,99 @@
 # I2P Network Constraints
 
-All I2PFS design decisions are constrained by I2P's operational characteristics. Implementors **MUST** internalize these parameters before implementing any subsystem. The single most common failure mode in I2P protocol design is ignoring these constraints and designing for clearnet assumptions.
+Every I2PFS design decision follows from how I2P actually behaves. Implementors **MUST** understand these parameters before building any subsystem. The most common failure in I2P protocol design is assuming clearnet conditions: short timeouts, bidirectional connections, cheap address lookups and burst bandwidth.
 
 ---
 
 ## Network Parameters
 
-| Parameter | Typical | Worst Case | Design Implication |
-|-----------|---------|------------|-------------------|
-| Round-Trip Time | 500–800 ms | 2000+ ms | Minimum RPC timeout: 30 s. All I/O must be non-blocking. |
-| Tunnel Lifetime | 10 minutes | 10 minutes (hard) | No connection state may outlive a tunnel. All requests must be idempotent. |
-| Tunnel Build Time | 5–30 s | 60 s | Tunnel pools must be pre-warmed. Tunnel build latency must not appear in operation latency. |
-| Raw I2NP MTU | ~1 KB | 64 KB | Protocol messages larger than 1 KB require I2NP-layer fragmentation; I2PFS frames should fit in ≤ 2 I2NP messages. |
-| Streaming MTU | ~60 KB | ~64 KB | Application-layer frames must not exceed 48 KB to leave headroom for I2P framing overhead. |
-| Effective Bandwidth | 8–32 KB/s | 2 KB/s | Conservative flow control. Pipeline depth must be limited to avoid tunnel saturation. No burst assumptions. |
-| Peer Reachability | 60–70% | ~40% | Replication factor of 5 is the minimum for acceptable availability. |
-| NetDB Lookup | 5–20 s | 45 s | I2P destination resolution is slow; destinations must be cached aggressively. |
+| Parameter | Typical | Worst case | Design implication |
+|---|---|---|---|
+| Round-trip time (end-to-end, 3+3 hops) | 500–800 ms | 2,000+ ms | All I/O is asynchronous. RPC timeouts adapt between 10 s and 30 s. |
+| Tunnel lifetime | 10 min | 10 min (hard) | No protocol state may depend on one tunnel. Requests are idempotent; sessions are capped at 10 min. |
+| Tunnel build time | 5–30 s | 60 s+ | Sessions and their tunnel pools are created ahead of need; tunnel builds never sit on an operation's critical path. |
+| Tunnel message size | 1,024 B fixed | — | A 32 KiB block crosses a tunnel as roughly 34 tunnel messages. Loss of any one fragment delays the whole I2NP message. |
+| Streaming packet (MTU) | ~1,730 B | — | Streams are byte streams: application frames may be larger than the MTU, and the streaming library splits them. |
+| Datagram size | ≤ 10 KiB recommended | 31,744 B hard limit | DHT RPCs are capped at 10,240 B, because large datagrams fragment and are lost more often. |
+| Usable bandwidth per tunnel pair | 8–32 KiB/s | 2 KiB/s | Conservative flow control, pipeline window ≤ 6 blocks, no burst assumptions. |
+| Peer reachability at a random moment | 60–70 % | ~40 % | Replication factor 5; proactive replication rather than passive caching. |
+| NetDB LeaseSet lookup | 5–20 s | 45 s | Destinations and LeaseSets are cached; the first message to a peer carries the sender's LeaseSet. |
 
 ---
 
-## Unidirectional Tunnel Asymmetry
+## Unidirectional Tunnels
 
-I2P tunnels are strictly **unidirectional**. Every logical "connection" between two nodes consists of two independent tunnel paths:
-
-- **Outbound tunnel** — built by the local node, used for sending
-- **Inbound tunnel** — built by the local node, published as a Lease Set, used for receiving responses
-
-The critical implication: a message can be successfully sent via an outbound tunnel while the response fails because the sender's inbound tunnel has expired or failed. I2PFS handles this by:
-
-1. **Idempotent requests** — retransmitting a request always produces the same result; there is no risk of double-processing
-2. **Separated failure handling** — an outbound send failure means retransmit on the same tunnel; an inbound response timeout means retry on a different provider or rebuild the inbound tunnel pool
-3. **No delivery assumptions** — a successful send never implies a successful receive
-
----
-
-## Garlic Routing and Message Bundling
-
-I2P uses **garlic routing** — multiple individually encrypted messages (called *cloves*) are bundled into a single encrypted garlic message and delivered in one tunnel traversal. The marginal cost of adding a small clove to an existing garlic message is zero in terms of additional tunnel hops.
-
-I2PFS exploits garlic routing by:
-
-- Bundling DHT responses with block data when both are ready simultaneously
-- Batching multiple `WANT_BLOCK` requests for different chunks into a single outbound message to the same provider
-- Piggybacking `ACK` messages and `PROVIDER` announcements onto data response messages
-- Attaching a Lease Set delivery clove to the first message in a new session, eliminating a separate NetDB lookup round trip
-
-!!! important "Maximum garlic batch size"
-    **48 KB** — leaving 12 KB headroom within the 60 KB streaming MTU for I2P framing and per-clove overhead.
-
----
-
-## SAM Bridge Constraints
-
-I2PFS communicates with I2P exclusively via the **SAM (Simple Anonymous Messaging) bridge v3.3+**. SAM imposes its own constraints:
-
-- SAM streaming sessions multiplex over a single TCP connection to the SAM bridge; high message rates can saturate this connection independently of tunnel bandwidth.
-- Each SAM session has a single I2P Destination. Multiple independent Destinations require multiple SAM sessions — which is the correct approach for I2PFS's identity separation model (see [Node Identity & Anonymity](identity-anonymity.md)).
-- Datagram sessions via SAM have a **31 KB payload limit** per datagram.
-- SAM session creation itself takes 2–10 s; sessions must be created in advance and pooled.
-
-### Required SAM Capabilities
+I2P tunnels carry traffic in **one direction only**. A logical exchange between two nodes uses four tunnels: the sender's outbound tunnel, the receiver's inbound tunnel, and, for the reply, the receiver's outbound tunnel and the sender's inbound tunnel.
 
 ```
-STREAM CONNECT                               outbound TCP-like connections
-STREAM ACCEPT                                inbound connection acceptance
-DATAGRAM SEND / RECV (repliable)             for DHT UDP-like RPCs
-DEST GENERATE style=SIGNATURE_TYPE=7         Ed25519 destination generation
-  with crypto=ECIES-X25519-AEAD-Ratchet      integrated encryption keys
-LOOKUP name=<b64dest>                        NetDB resolution
-SESSION CREATE STYLE=STREAM                  streaming session
-SESSION CREATE STYLE=DATAGRAM                datagram session
-SESSION SET DESTINATION=TRANSIENT            per-retrieval ephemeral destinations
-BLINDING GENERATE                            blinded Lease Set keys
+ Node A                                                           Node B
+ ┌──────┐   A.outbound    ┌─────────┐   B.inbound    ┌──────┐
+ │      │ ──────────────► │ garlic  │ ─────────────► │      │
+ │      │                 │ routing │                │      │
+ │      │ ◄────────────── │         │ ◄───────────── │      │
+ └──────┘   A.inbound     └─────────┘   B.outbound   └──────┘
 ```
+
+So a request can arrive while its reply is lost on a different path. I2PFS handles this with three rules:
+
+1. **Idempotent requests.** Repeating any request (`WANT`, `GET_PROVIDERS`, `ADD_PROVIDER`, `PUT_MP`) has the same effect as sending it once. Retransmission is always safe.
+2. **No delivery inference.** A successful send never means the request was received. Only a valid reply counts as progress.
+3. **Retry elsewhere, not harder.** A missing reply means "try another peer or provider". Repeated retries to the same peer after a timeout are limited to one.
 
 ---
 
-## Why These Constraints Drive Every Decision
+## Garlic Routing and What the Application Controls
+
+I2P bundles several encrypted *cloves* into one *garlic message*. The I2P router, not the application, decides how cloves are bundled. Through SAM, an application controls only:
+
+- **How much it writes and when.** I2PFS coalesces frames bound for the same stream that become ready within `COALESCE_WINDOW_MS` (50 ms) into one Noise transport message, up to `COALESCE_MAX_BYTES` (48 KiB). For example, several `WANT`s go out as one message instead of several.
+- **Which Destination it sends from.** This is the basis of the identity separation in [Node Identity & Anonymity](identity-anonymity.md).
+- **Session options passed to I2CP**, such as tunnel quantities, LeaseSet type and whether to publish the LeaseSet.
+
+With ECIES-X25519-AEAD-Ratchet destinations, the router automatically bundles the sender's LeaseSet with the first messages to a new peer. The peer can therefore reply without a NetDB lookup, which is why Client sessions can leave their LeaseSet unpublished.
+
+---
+
+## SAM Bridge Requirements
+
+I2PFS talks to the router **only** through SAM v3.3 or later.
+
+| SAM feature | Used for |
+|---|---|
+| `HELLO VERSION MIN=3.3` | Version negotiation |
+| `SESSION CREATE STYLE=DATAGRAM` | DHT session (repliable, signed datagrams) |
+| `SESSION CREATE STYLE=STREAM` | Provider and Seed sessions |
+| `SESSION CREATE STYLE=PRIMARY` + `SESSION ADD` | Client session with STREAM and DATAGRAM subsessions sharing one transient Destination |
+| `STREAM CONNECT` / `STREAM ACCEPT` | AnonSwap connections |
+| `NAMING LOOKUP NAME=<b32 or b33>` | Resolving destinations, including blinded `b33` addresses |
+| `DESTINATION=TRANSIENT` | Router-generated throwaway Destinations |
+| `SIGNATURE_TYPE=7` | EdDSA-SHA512-Ed25519 destinations (required for LeaseSet blinding) |
+
+I2CP options set by I2PFS:
+
+| Option | Value | Session |
+|---|---|---|
+| `i2cp.leaseSetEncType` | `4` (ECIES-X25519) | all |
+| `i2cp.leaseSetType` | `5` (encrypted LeaseSet) | Provider, Seed |
+| `i2cp.dontPublishLeaseSet` | `true` | Client |
+| `inbound.quantity` / `outbound.quantity` | see [Latency](latency.md#tunnel-pools) | all |
+| `inbound.length` / `outbound.length` | `3` (MUST NOT be lower than 2) | all |
+| `i2cp.reduceOnIdle` | `false` | DHT, Provider, spare Client sessions |
+
+!!! warning "SAM bridge limits"
+    - All streams of a session share one TCP connection to the bridge, and one control socket per session must stay open. A slow reader on any stream stalls the others, so I2PFS reads every socket continuously.
+    - Creating a session takes 2–10 s, plus tunnel builds. Sessions are created before they are needed. See [Latency Optimization](latency.md#client-session-pool).
+    - The bridge MUST support `b33` lookups. Implementations MUST check this at startup by resolving their own Provider `b33` address, and refuse to run without it.
+
+---
+
+## How the Constraints Drive the Design
 
 | Constraint | Protocol consequence |
 |---|---|
-| 500–2000 ms RTT | All DHT timeouts ≥ 30 s; async-first design mandatory throughout |
-| 10-minute tunnel lifetime | Sessions are stateless and idempotent; no long-lived connection state |
-| 8–32 KB/s bandwidth | 32 KB chunk size; pipeline window ≤ 6; garlic batching mandatory |
-| 60–70% peer reachability | Replication factor R=5 as minimum; proactive push (not passive announce) |
-| Unidirectional tunnels | Per-retrieval session rotation; retry-safe request design |
-| No clearnet | All peer discovery via DHT only; no mDNS, no bootstrap servers |
+| 0.5–2 s RTT | Adaptive 10–30 s RPC timeouts; α starts at 1; pipelined fetches; 0-RTT `WANT` inside the Noise handshake |
+| 10-min tunnel lifetime | Sessions ≤ 600 s; stateless idempotent requests; resumable downloads |
+| 8–32 KiB/s | 32 KiB chunks; window 2–6; one root lookup per file (leaves come from the root's providers) |
+| 60–70 % reachability | R = 5, repair below 3 |
+| Slow NetDB | Full Destinations carried in DHT `NodeList`s; LeaseSet bundling on first contact |
+| Datagram fragmentation | DHT messages ≤ 10 KiB; ≤ 16–20 node entries per reply |
+| No clearnet, no central servers | Discovery only through the DHT; bootstrap from a user-supplied list of DHT destinations |
