@@ -4,178 +4,231 @@
 
 ## Overview
 
-AnonSwap is I2PFS's block exchange protocol. It is built on three core principles:
+AnonSwap moves blocks from a provider to a consumer over one I2P streaming connection. Four principles shape it:
 
-1. **Fixed binary frames only.** Every field is at a fixed offset with a known size, enabling zero-copy deserialization and eliminating parser attack surface. No CBOR, no JSON, no variable-length schema-implicit encoding.
-2. **No persistent peer state.** AnonSwap maintains no per-peer history beyond the current session's Noise handshake keys and ratchet state. No credit scores, no want-list histories, no connection scores.
-3. **Sessions are ephemeral by design.** A session is created for a specific content retrieval and torn down when complete. Session IDs are never reused.
+1. **Pull only.** A provider never sends a block nobody asked for. The consumer controls pacing, so flow control needs no ACKs, and a node cannot be flooded with unsolicited data.
+2. **Fixed, minimal framing.** Every frame is `type ‖ length ‖ payload`, with fixed-size fields inside. No CBOR, JSON or schema-implicit encodings, so there is little parser attack surface.
+3. **No peer memory.** A provider keeps no state about a consumer beyond the live session: no credit, no history, no want-lists.
+4. **Short sessions.** One session serves one root ACI for at most 600 s, the lifetime of one tunnel generation, and then closes.
 
----
-
-## Session Establishment — Noise_IKpsk2
-
-AnonSwap uses **Noise_IKpsk2** for session establishment. This pattern was chosen for three reasons:
-
-1. **1 RTT establishment:** The initiator sends its ephemeral key and encrypted payload in message 1. The responder replies in message 2. Application data flows immediately after.
-2. **Responder static key privacy:** The responder's static key is never revealed to passive observers. An eavesdropper cannot determine which node is acting as provider.
-3. **PSK capability check:** The pre-shared key slot allows use of a content-derived key as an additional authentication factor — only a consumer who correctly performed a DHT lookup for the specific content can complete the handshake.
-
-### Handshake Pattern
-
-```
-Prologue: "I2PFS-AnonSwap-v1"   (both parties must match)
-
-  Initiator (Consumer)             Responder (Provider)
-  ─────────────────────────────────────────────────────
-  → e, es, s, ss, psk              ← message 1 (encrypted)
-                                    e, ee, se ← message 2
-  ─────────────────────────────────────────────────────
-  [Both parties derive: send_key, recv_key, nonce_counters]
-```
-
-### PSK Derivation
-
-```python
-psk := HKDF-SHA256(
-    ikm  = dht_key_for_content,    # 32-byte epoch-derived DHT key (public)
-    salt = "I2PFS-session-psk",
-    info = session_id,             # 16-byte ephemeral random session ID
-    len  = 32
-)
-```
-
-The PSK derived from the content's DHT key means that only a consumer who correctly performed the DHT lookup can complete the handshake. This is a lightweight capability check requiring no per-content access list on the provider.
-
-### Handshake Message Sizes
-
-| Message | Direction | Size |
-|---------|-----------|------|
-| Message 1 | Consumer → Provider | ~128 bytes |
-| Message 2 | Provider → Consumer | ~64 bytes |
+The same protocol serves consumers, new replicas fetching from a seed, and repair transfers between providers.
 
 ---
 
-## Frame Format
+## Connection Setup
 
-All AnonSwap messages use a fixed binary frame:
+The consumer opens a stream from its **Client** session to the provider's Destination. It resolves that Destination from the `b33` address built from the locator's `signing_pub`, caching the result for the epoch. It then sends:
 
 ```
-AnonSwap Frame (binary, little-endian)
-├── frame_type  : 1 byte   (message type ID; see table below)
-├── session_id  : 16 bytes (ephemeral, per-retrieval; random; never reused)
-├── sequence    : 8 bytes  uint64, per-session counter; monotonically increasing
-├── payload_len : 4 bytes  uint32
-└── payload     : payload_len bytes (type-specific)
-
-Total overhead: 29 bytes per frame
+Consumer → Provider:  HELLO[40] ‖ u16 len ‖ Noise message 1
+Provider → Consumer:  u16 len ‖ Noise message 2
+Both directions:      (u16 len ‖ Noise transport message)*
 ```
 
-### Frame Types
+### HELLO
 
-| `frame_type` | Name | Direction | Payload |
+```
+"I2AS" │ version 0x01 │ reserved[3] │ dht_key[32]
+```
+
+The HELLO tells the provider which content the session is for, without naming the ACI. The provider keeps a table `dht_key → root ACI` for every root it serves, covering the previous, current and next content epochs. If the `dht_key` is unknown, the provider **closes the stream without replying**. An unknown key and a failed handshake look identical, so a prober learns nothing.
+
+HELLO is sent in clear *within* the stream, which is itself end-to-end encrypted by I2P to the provider's Destination. Only the provider sees it, and it is bound into the Noise prologue, so tampering with it breaks the handshake.
+
+---
+
+## Handshake — Noise_NKpsk0
+
+```
+Protocol:  Noise_NKpsk0_25519_ChaChaPoly_BLAKE2s
+Prologue:  "I2PFS-AnonSwap-v1" ‖ HELLO
+PSK:       KDF("I2PFS v1 anonswap psk", root_aci ‖ u32 content_epoch)
+
+  NKpsk0:
+    <- s                    (responder static known from the locator)
+    ...
+    -> psk, e, es           message 1: 48 bytes + encrypted payload
+    <- e, ee                message 2: 48 bytes + encrypted payload
+```
+
+| Property | How it is achieved |
+|---|---|
+| **Consumer anonymity** | The initiator has no static key; it sends only a fresh ephemeral key. Two sessions from the same consumer share nothing. |
+| **Provider authentication** | Only the holder of the Noise static key from the locator can complete `es`. |
+| **Access check** | The PSK is derived from the root ACI. A peer that knows only `dht_key` (for example a DHT router) cannot produce a valid message 1, and the provider rejects it before doing any further work. |
+| **Forward secrecy** | `ee` mixes fresh ephemeral keys on both sides. Transport keys do not depend on long-term secrets alone. |
+| **1 RTT** | Application data travels in both handshake messages (see below). |
+
+The provider derives the PSK for the epoch that matches the `dht_key` in HELLO, which may be the previous, current or next epoch.
+
+!!! note "Why not IKpsk2 (v1.0 draft)"
+    `IK` requires the initiator to have a static key and send it encrypted in message 1. For an anonymous consumer that key is either long-lived, which makes every retrieval linkable, or freshly generated, which means it authenticates nothing and costs 48 extra bytes. The v1.0 draft also put `psk` in message 1, which is the `psk0`/`psk1` position, not `psk2`. And it derived the PSK from the public `dht_key`, so any DHT observer could pass the check. `NKpsk0` keyed by the ACI fixes all three.
+
+```rust
+pub const NOISE_PARAMS: &str = "Noise_NKpsk0_25519_ChaChaPoly_BLAKE2s";
+
+pub fn hello(dht_key: &[u8; 32]) -> [u8; 40] {
+    let mut h = [0u8; 40];
+    h[..4].copy_from_slice(b"I2AS");
+    h[4] = 0x01;
+    h[8..].copy_from_slice(dht_key);
+    h
+}
+
+pub fn initiator(aci: &Aci, epoch: u32, provider_static: &[u8; 32])
+    -> Result<([u8; 40], snow::HandshakeState), snow::Error>
+{
+    let h = hello(&dht_key(aci, epoch));
+    let prologue = [b"I2PFS-AnonSwap-v1".as_slice(), &h].concat();
+    let psk = session_psk(aci, epoch);
+    let hs = snow::Builder::new(NOISE_PARAMS.parse()?)
+        .remote_public_key(provider_static)
+        .psk(0, &psk)
+        .prologue(&prologue)
+        .build_initiator()?;
+    Ok((h, hs))
+}
+
+pub fn responder(hello: &[u8; 40], aci: &Aci, epoch: u32, static_priv: &[u8; 32])
+    -> Result<snow::HandshakeState, snow::Error>
+{
+    let prologue = [b"I2PFS-AnonSwap-v1".as_slice(), hello].concat();
+    let psk = session_psk(aci, epoch);
+    snow::Builder::new(NOISE_PARAMS.parse()?)
+        .local_private_key(static_priv)
+        .psk(0, &psk)
+        .prologue(&prologue)
+        .build_responder()
+}
+```
+
+### 0-RTT requests
+
+Message 1 carries an encrypted payload, and the consumer SHOULD put its first `WANT` frame in it: usually the root ACI, or the first window of leaves when resuming. Message 2 carries the provider's reply. The root block (≤ 40,960 bytes) fits inside message 2, so **an inline file arrives in a single round trip** after the stream opens.
+
+The message-1 payload is protected by `es` and the PSK but not by `ee`. If the provider's static key were later compromised *and* the attacker knew the ACI, it could read which blocks were requested in message 1. Because the requested blocks are public ciphertext identified by public ACIs, this is accepted.
+
+---
+
+## Transport
+
+After the handshake, each direction carries `u16 length ‖ Noise transport message`, with a 65,535-byte maximum. Each decrypted message holds one or more frames:
+
+```
+type (1) │ length u16 (2) │ payload (length)
+```
+
+| Type | Frame | Direction | Payload |
 |---|---|---|---|
-| `0x01` | `WANT_BLOCK` | Consumer → Provider | `aci[38] ‖ max_size[4]` = 42 bytes |
-| `0x02` | `HAVE_BLOCK` | Provider → Consumer | `aci[38] ‖ size[4] ‖ chunk_index[4]` = 46 bytes |
-| `0x03` | `SEND_BLOCK` | Provider → Consumer | `aci[38] ‖ chunk_index[4] ‖ block_data[var]` |
-| `0x04` | `DONT_HAVE` | Provider → Consumer | `aci[38]` = 38 bytes |
-| `0x05` | `ACK` | Consumer → Provider | `aci[38] ‖ chunk_index[4]` = 42 bytes |
-| `0x06` | `RESUME_REQ` | Consumer → Provider | `aci[38] ‖ bitmap_len[4] ‖ bitmap[var]` |
-| `0x07` | `RESUME_ACK` | Provider → Consumer | `aci[38] ‖ avail_bitmap_len[4] ‖ avail_bitmap[var]` |
-| `0x08` | `RATCHET` | Either → Either | `new_ratchet_key[32]` |
-| `0x09` | `SESSION_END` | Either → Either | `reason[1]` (see [error codes](types-constants.md#error-codes)) |
+| `0x01` | `WANT` | C → P | 1–16 ACIs (36 B each) |
+| `0x02` | `BLOCK` | P → C | `aci[36] ‖ block` |
+| `0x03` | `DONT_HAVE` | P → C | `aci[36] ‖ status` |
+| `0x04` | `CANCEL` | C → P | `aci[36]` |
+| `0x05` | `PADDING` | either | ignored bytes |
+| `0x0F` | `CLOSE` | either | `status` |
+
+Receiving a reserved frame type, a malformed frame, or a `BLOCK` that was not requested is a `PROTOCOL_ERROR`: the receiver sends `CLOSE(0x01)` and drops the session.
+
+```rust
+#[derive(Debug, PartialEq)]
+pub enum Frame<'a> {
+    Want(Vec<Aci>),
+    Block { aci: Aci, data: &'a [u8] },
+    DontHave { aci: Aci, reason: u8 },
+    Cancel(Aci),
+    Padding(usize),
+    Close(u8),
+}
+
+/// Parses every frame in one decrypted Noise message.
+pub fn decode_frames(mut buf: &[u8]) -> Result<Vec<Frame<'_>>, u8> {
+    const PROTOCOL_ERROR: u8 = 0x01;
+    let mut frames = Vec::new();
+    while !buf.is_empty() {
+        if buf.len() < 3 {
+            return Err(PROTOCOL_ERROR);
+        }
+        let ty = buf[0];
+        let len = u16::from_le_bytes([buf[1], buf[2]]) as usize;
+        let p = buf.get(3..3 + len).ok_or(PROTOCOL_ERROR)?;
+        let aci = || Aci::from_bytes(&p[..ACI_LEN]).map_err(|_| PROTOCOL_ERROR);
+        frames.push(match (ty, len) {
+            (0x01, n) if n > 0 && n % ACI_LEN == 0 && n / ACI_LEN <= 16 => Frame::Want(
+                p.chunks(ACI_LEN).map(Aci::from_bytes).collect::<Result<_, _>>().map_err(|_| PROTOCOL_ERROR)?,
+            ),
+            (0x02, n) if n > ACI_LEN && n <= ACI_LEN + MAX_BLOCK_SIZE => {
+                Frame::Block { aci: aci()?, data: &p[ACI_LEN..] }
+            }
+            (0x03, n) if n == ACI_LEN + 1 => Frame::DontHave { aci: aci()?, reason: p[ACI_LEN] },
+            (0x04, n) if n == ACI_LEN => Frame::Cancel(aci()?),
+            (0x05, n) => Frame::Padding(n),
+            (0x0F, 1) => Frame::Close(p[0]),
+            _ => return Err(PROTOCOL_ERROR),
+        });
+        buf = &buf[3 + len..];
+    }
+    Ok(frames)
+}
+```
+
+### Rekeying
+
+Each side counts the transport messages it sends and receives. After every `ANONSWAP_REKEY_INTERVAL` (1,024) messages in one direction, the sender calls `rekey_outgoing()` and the receiver calls `rekey_incoming()` at the same message boundary. No frame is needed, because both sides count the same messages. In `snow` this is `TransportState::rekey_outgoing` / `rekey_incoming`, which implement Noise `Rekey()`.
 
 ---
 
-## Retrieval Session Lifecycle
+## Provider Behaviour
+
+- **Root restriction.** A session may request only blocks that belong to the DAG of the root named in HELLO: the root itself, its index blocks and its leaves. The provider checks membership with a local index and answers `DONT_HAVE(NOT_FOUND)` for anything else. A consumer therefore cannot use a session for one file to probe whether the provider holds another.
+- **Answer every WANT.** Each requested ACI gets exactly one `BLOCK` or `DONT_HAVE`. A `DONT_HAVE` MUST be sent within `ANONSWAP_DONT_HAVE_DEADLINE_S` (5 s); silence is never an answer.
+- **FIFO with a cap.** WANTs are served in arrival order. More than `ANONSWAP_MAX_OUTSTANDING` (8) unanswered WANTs in one session are answered `DONT_HAVE(BUSY)`.
+- **CANCEL.** If a cancelled block is not yet being sent, it is dropped from the queue without a reply. If it is already being sent, it completes.
+- **Limits.** A provider accepts at most 32 concurrent inbound sessions per provider identity. Beyond that, it sends `CLOSE(BUSY)` right after the handshake.
+- **Lifetime.** Sessions close with `CLOSE(TIMEOUT)` after 120 s idle or 600 s total.
+
+## Consumer Behaviour
 
 ```
-Consumer                               Provider
-   │                                       │
-   │   [Derive PSK from content DHT_key]   │
-   │                                       │
-   │──── Noise_IKpsk2 Message 1 ──────────►│
-   │                                       │  [Verify PSK; establish session]
-   │◄─── Noise_IKpsk2 Message 2 ───────────│
-   │                                       │
-   │  [Optional: resume if checkpoint]     │
-   │──── RESUME_REQ(aci, bitmap) ─────────►│
-   │◄─── RESUME_ACK(aci, avail_bitmap) ────│
-   │                                       │
-   │──── WANT_BLOCK(aci, chunk_i) ────────►│  ┐
-   │──── WANT_BLOCK(aci, chunk_j) ────────►│  │ pipelined,
-   │──── WANT_BLOCK(aci, chunk_k) ────────►│  │ window ≤ 6
-   │                                       │  ┘
-   │◄─── SEND_BLOCK(aci, chunk_i, data) ───│  (optimistic: no HAVE_BLOCK round trip)
-   │◄─── SEND_BLOCK(aci, chunk_j, data) ───│
-   │◄─── SEND_BLOCK(aci, chunk_k, data) ───│
-   │                                       │
-   │──── ACK(aci, chunk_i) ───────────────►│  (window slides)
-   │──── ACK(aci, chunk_j) ───────────────►│
-   │                                       │
-   │  [Verify: BLAKE3(data‖tag) == ACI]    │
-   │  [Decrypt chunk; update bitmap]       │
-   │                                       │
-   │──── SESSION_END(0x00) ───────────────►│
+                       ┌─────────────────────────────────────────────┐
+  wanted queue ───────►│ in flight ≤ window (2–6)                    │──► WANT frames (coalesced, ≤ 16 per frame)
+                       │                                             │
+  BLOCK received ─────►│ verify ACI → store → free slot → refill     │
+  DONT_HAVE received ─►│ free slot → requeue on another provider     │
+  stage timeout ──────►│ escalate (race another provider)            │
+                       └─────────────────────────────────────────────┘
 ```
 
-### Optimistic Sending
-
-Providers send `SEND_BLOCK` **immediately** after receiving `WANT_BLOCK` without waiting for any confirmation. This eliminates the `HAVE_BLOCK → WANT_BLOCK[confirm]` round trip, saving 500–800 ms per block at typical I2P RTTs. The consumer's `ACK` serves only as a flow control signal (sliding window), not as a delivery confirmation.
-
-Providers that cannot serve a block MUST send `DONT_HAVE` within **5 seconds** of receiving `WANT_BLOCK`. Silence is not an acceptable response.
+- **Window.** `window = clamp(ceil(srtt / transfer_time) + 1, 2, 6)`, with `transfer_time = 32 KiB / measured throughput`. See [Latency](latency.md#request-pipelining).
+- **Several providers.** A consumer SHOULD fetch from up to 3 providers at once, each in its own session with its own window, and spread the leaf queue across them. That speeds up downloads and limits how much of one retrieval any single provider sees.
+- **Bad data.** A `BLOCK` that fails ACI verification ends the session with `CLOSE(PROTOCOL_ERROR)`, and that provider is excluded for the rest of the retrieval.
+- **Racing.** When the timeout chain races a block on a second provider and one copy arrives, the consumer sends `CANCEL` to the other.
+- **Jitter.** The consumer SHOULD wait a random 0–2 s between finishing a DHT lookup and sending the first `HELLO`. This weakens timing correlation between the lookup and the fetch.
 
 ---
 
-## Session Anonymity
+## Session Lifecycle
 
-**Ephemeral session IDs:** Each session uses a 16-byte random `session_id` generated fresh. Session IDs are never reused. A provider receiving two sessions with different `session_id` values cannot determine whether they originate from the same consumer.
+```
+Consumer (Client session)                       Provider (Provider session)
+   │                                                  │
+   │  STREAM CONNECT <provider b33 destination>       │
+   │─── HELLO(dht_key) ‖ msg1 [WANT(root)] ──────────►│ lookup dht_key → ACI; derive PSK
+   │                                                  │ read msg1 (fails → silent close)
+   │◄── msg2 [BLOCK(root)] ───────────────────────────│
+   │  verify root, unwrap ReadCap, list leaves        │
+   │─── WANT(leaf0, leaf1, leaf2) ───────────────────►│
+   │◄── BLOCK(leaf0) ─────────────────────────────────│
+   │─── WANT(leaf3) ─────────────────────────────────►│  (slot freed → refill)
+   │◄── BLOCK(leaf1) ─────────────────────────────────│
+   │◄── DONT_HAVE(leaf2, NOT_FOUND) ──────────────────│  → requeue leaf2 elsewhere
+   │                    …                             │
+   │─── CLOSE(OK) ───────────────────────────────────►│
+```
 
-**Per-retrieval Client SAM session:** The consumer's sessions originate from a Client SAM Session that is rotated for each top-level content retrieval (one root ACI = one SAM session rotation). The I2P Destination seen by the provider changes with each new retrieval.
-
-**No persistent want-list:** There is no concept of a broadcast want-list. `WANT_BLOCK` messages are sent unicast only to providers discovered via DHT lookup.
+If a session hits its 600 s cap partway through a retrieval, the consumer opens a new session to the same provider. If the current Client session is older than its own operation budget, it uses a fresh Client session from the pool.
 
 ---
 
-## Symmetric Ratchet
+## Traffic Shaping
 
-After every **1,000 AnonSwap messages** within a session (tracked via the `sequence` counter), both parties advance the symmetric ratchet:
-
-```python
-# Party whose sequence hits the 1,000-message mark:
-ratchet_key_new = CSPRNG(32 bytes)
-send RATCHET frame with payload = ratchet_key_new
-send_key_new = BLAKE3(current_send_key || ratchet_key_new || "I2PFS-ratchet-send")[:32]
-send_key = send_key_new
-sequence = 0
-
-# Receiving party, on RATCHET frame:
-recv_key_new = BLAKE3(current_recv_key || ratchet_key_new || "I2PFS-ratchet-recv")[:32]
-recv_key = recv_key_new
-```
-
-**Post-compromise security guarantee:** If an attacker obtains current session keys and then loses access, the ratchet step — incorporating fresh random material from `ratchet_key_new` — ensures the attacker cannot decrypt future messages. The maximum exposure window for any compromise is bounded to ≤ 1,000 messages (~32 MB at 32 KB per message).
-
----
-
-## Flow Control
-
-Per-session window-based flow control prevents a fast publisher from overwhelming a slow provider's tunnel:
-
-```python
-SEND_WINDOW = clamp(
-    value = floor(RTT_p50_ms / block_transfer_time_ms) + 2,
-    min   = 2,
-    max   = 6
-)
-
-# block_transfer_time_ms = (32768 * 8) / (effective_bandwidth_kbps * 1000)
-
-in_flight = 0
-# On SEND_BLOCK sent:      in_flight++
-# On ACK received:         in_flight--; send next pending block if in_flight < SEND_WINDOW
-# On timeout (30 s):       in_flight--; halve SEND_WINDOW (min 1); retransmit
-# On DONT_HAVE:            in_flight--; route WANT_BLOCK to next provider
-```
-
-!!! note "Why max window is 6, not 8"
-    A window of 8 at typical I2P bandwidth puts 256 KB in flight simultaneously (~8–32 seconds of tunnel capacity). This risks tunnel saturation on the provider side and produces self-inflicted congestion. A cap of 6 (192 KB in flight) is calibrated for the I2P bandwidth envelope.
+`BLOCK` sizes reveal little, because almost every leaf is exactly 32,784 bytes. Root blocks and the final partial leaf have distinctive sizes. Providers MAY append a `PADDING` frame so that root and last-leaf messages are rounded up to the next 4 KiB, which hides small-file sizes from on-path observers of message lengths. Padding is optional because I2P already obscures message boundaries considerably through tunnel fragmentation.

@@ -4,97 +4,117 @@
 
 ## Primitive Selection
 
-| Primitive | Algorithm | Rationale |
-|-----------|-----------|-----------|
-| AEAD encryption | ChaCha20-Poly1305 (RFC 8439) | Constant-time on all hardware; no AES-NI requirement; 256-bit security |
-| Key agreement | X25519 (ECDH) | Constant-time; 32-byte keys; native I2P crypto compatibility; high performance |
-| Signatures | Ed25519 | 64-byte signatures; fast batch verification; native I2P support; 128-bit security |
-| Content hashing | BLAKE3 | ~3× faster than SHA-256; built-in parallel tree hashing enables per-chunk streaming verification |
-| Key derivation | HKDF-SHA256 (RFC 5869) | Composable; domain-separated; widely audited |
-| Passphrase KDF | Argon2id (RFC 9106) | Memory-hard; resists GPU and ASIC brute-force of user-chosen passphrases |
-| Session handshake | Noise_IKpsk2 | Pre-shared key enables fast reconnection; responder static key hidden from passive observers; 1 RTT establishment |
-| Symmetric ratchet | BLAKE3-based KDF chain | Lightweight; provides break-in recovery without Double Ratchet overhead impractical for bulk transfer |
-| Random generation | OS CSPRNG (`getrandom` / `CryptGenRandom`) | Platform-native; no custom entropy pools |
+I2PFS v1 uses one cipher suite, identified as `suite = 0x01` in wire objects.
+
+| Function | Algorithm | Rationale |
+|---|---|---|
+| AEAD | ChaCha20-Poly1305 (RFC 8439) | Constant-time in software on every CPU; no AES-NI dependency; 256-bit keys |
+| Key agreement | X25519 (RFC 7748) | Constant-time; 32-byte keys; same curve as I2P's ECIES and Noise |
+| Signatures | Ed25519 (RFC 8032), strict verification | 64-byte signatures; native to I2P; supports key blinding |
+| Hash / KDF / XOF | BLAKE3 | Fast; one primitive serves as hash, KDF (`derive_key`) and XOF |
+| Session handshake | Noise `NKpsk0_25519_ChaChaPoly_BLAKE2s` | Anonymous initiator, authenticated responder, PSK access check, 1 RTT |
+| Passphrase KDF | Argon2id (RFC 9106) | Memory-hard; resists GPU/ASIC guessing of user passphrases |
+| Randomness | OS CSPRNG (`getrandom`) | No user-space entropy pools |
+
+HKDF-SHA256 from the v1.0 draft has been removed. BLAKE3's `derive_key` mode already provides domain separation through its context string. Using it everywhere removes one primitive and one dependency, and it gives every derivation one uniform form: `KDF(context, fixed-length inputs)`. The full list of contexts is in [Types](types-constants.md#kdf-contexts).
 
 !!! danger "Implementation requirement"
-    All cryptographic operations (AEAD, key derivation, handshakes) **MUST** use constant-time implementations. Timing side-channels in crypto code can leak key material. Use audited libraries (libsodium, ring, BoringSSL) rather than custom implementations.
+    All secret-dependent operations (AEAD, X25519, Ed25519 signing, key derivation, MAC and tag comparison) **MUST** be constant-time. Use audited implementations such as RustCrypto, dalek or libsodium. **Never** compare tags or keys with `==` on byte slices that hold secrets; use `subtle::ConstantTimeEq`. Comparing ACIs and other public hashes with ordinary equality is fine.
+
+---
+
+## Key Derivation
+
+```rust
+pub fn kdf(context: &str, parts: &[&[u8]]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_derive_key(context);
+    for p in parts {
+        h.update(p);
+    }
+    *h.finalize().as_bytes()
+}
+```
+
+Rules:
+
+1. Every context string starts with `"I2PFS v1 "` and is used for exactly one purpose.
+2. Every input part has a fixed length, so concatenation is unambiguous. Variable-length data is never fed to the KDF directly; hash it first.
+3. Key material is the input, never the context. Context strings are compile-time constants.
 
 ---
 
 ## Argon2id Parameters
 
-Minimum parameters for all Argon2id invocations in this protocol:
+`node.key` is sealed with a key from Argon2id, using these minimum parameters:
 
-```
-t (iterations)  = 3
-m (memory)      = 65536  (64 MB)
-p (parallelism) = 4
-```
+| Parameter | Minimum |
+|---|---|
+| Memory `m` | 65,536 KiB (64 MiB) |
+| Iterations `t` | 3 |
+| Parallelism `p` | 4 |
+| Salt | 16 random bytes, stored in `node.key` |
+| Output | 32 bytes |
 
-These are minimums. Implementations MAY use higher parameters where user experience permits.
-
----
-
-## Forward Secrecy
-
-Forward secrecy in I2PFS operates at two levels:
-
-**Session level:** All AnonSwap sessions use Noise_IKpsk2 with ephemeral X25519 keys generated fresh for each session. Compromise of the Provider Static Key does not expose content of past sessions — only enables impersonation for future sessions until the next key rotation.
-
-**Content level:** Each published file uses a fresh randomly generated `content_root_key` stored only in the ReadCap. Compromise of the publisher's node after publication does not expose the content if the ReadCap was distributed out-of-band and the node's key material is subsequently destroyed.
+Implementations MAY raise `m` and `t`. They MUST record the parameters they use if they deviate from the defaults, so that the key file stays portable.
 
 ---
 
-## Nonce Management
+## Nonce Strategy
 
 !!! danger "Critical"
-    Nonce reuse under the same key is **catastrophic** for ChaCha20-Poly1305 — it reveals the XOR of two plaintexts. I2PFS prevents reuse through deterministic nonce derivation, eliminating any reliance on random nonce uniqueness for content encryption.
+    Reusing a (key, nonce) pair with ChaCha20-Poly1305 reveals the XOR of two plaintexts and allows Poly1305 forgeries. I2PFS avoids the problem by construction: keys that encrypt more than one message never use random nonces, and keys that encrypt exactly one message use a fixed nonce.
 
-### Per-Chunk Content Nonces
-
-```python
-chunk_nonce[i] := BLAKE3(content_root_key || "I2PFS-nonce" || uint32_le(i))[:12]
-```
-
-Because `content_root_key` is unique per publish and `i` is the chunk index, no two encryptions under the same key ever produce the same nonce.
-
-### Session Nonces (Noise Transport Phase)
-
-Standard Noise protocol 64-bit little-endian counter nonces, starting at 0. Sessions MUST be torn down and re-established before the counter reaches 2^32 messages (enforced by the symmetric ratchet at every 1,000 messages — see [AnonSwap Protocol](anonswap.md#symmetric-ratchet)).
-
-### ReadCap Wrapping Nonces
-
-Random 12-byte nonces are used **only** for wrapping the ReadCap per recipient. This is safe because each wrapping uses a fresh ephemeral X25519 key, making the wrapping key itself single-use by construction.
+| Use | Key | Nonce | Why it is safe |
+|---|---|---|---|
+| Content chunk *i* | `KDF(chunk key, content_root_key ‖ i)` | `0^12` | Each chunk key encrypts exactly one plaintext; `content_root_key` is fresh per publication |
+| ReadCap wrapping | `KDF(readcap wrap, shared ‖ ek_pub ‖ recipient_pub)` | `0^12` | Fresh ephemeral key per entry, so each wrap key is used once |
+| Block at rest | `KDF(storage block, storage_key ‖ aci)` | `0^12` | The plaintext of a given ACI never changes (it is content-addressed), so re-encrypting gives identical output |
+| Locator | `KDF(provider locator, aci ‖ epoch)` | random 96-bit | Shared by every provider of one ACI in one epoch, so at most tens of messages per key and collision probability ≈ 2⁻⁸⁰ |
+| MP value | `KDF(mp value, channel_pub ‖ epoch)` | random 96-bit | At most a few hundred updates per channel per epoch |
+| Noise transport | Noise CipherState | 64-bit counter | Standard Noise; `Rekey()` every 1,024 messages |
 
 ---
 
-## HKDF Domain Separation
+## Forward Secrecy and Compromise Recovery
 
-All HKDF invocations in this protocol use explicit domain separation labels in the `info` parameter. The following labels are defined:
+**Transport (AnonSwap).** Each session runs a fresh Noise handshake with ephemeral X25519 keys. Recorded traffic stays confidential even if the provider's Noise static key or the PSK later leaks. Inside a session, both sides call Noise `Rekey()` on their sending CipherState every `ANONSWAP_REKEY_INTERVAL` (1,024) messages. Rekey is one-way, so a key captured from memory cannot decrypt earlier messages in the same session.
 
-| Label | Context |
-|-------|---------|
-| `"I2PFS-DHT-epoch"` | DHT_ID epoch derivation |
-| `"I2PFS-DHT-key"` | Content DHT_key from ACI |
-| `"I2PFS-chunk-key"` | Per-chunk encryption key from content_root_key |
-| `"I2PFS-readcap-wrap"` | ReadCap wrapping key from X25519 shared secret |
-| `"I2PFS-session-psk"` | AnonSwap session PSK |
-| `"I2PFS-MP-blind"` | Mutable Pointer epoch blind factor |
-| `"I2PFS-MP-epoch"` | Mutable Pointer epoch subkey |
-| `"I2PFS-provider-token"` | Blinded provider token |
+**Post-compromise recovery** happens per session. Sessions last at most 600 s and every new session runs a new ephemeral DH, so an attacker who captured one session's keys loses access when that session ends. I2PFS has no in-session DH ratchet. The AnonSwap payload is mostly blocks that are already end-to-end encrypted, and sessions never outlive a tunnel, so a DH ratchet would add complexity for no meaningful gain.
+
+!!! warning "v1.0 draft erratum"
+    The v1.0 draft claimed post-compromise security from a "symmetric ratchet" that sent the new ratchet key **inside** the compromised channel. An attacker who holds the current keys reads that frame and follows the ratchet, so the construction gave no recovery at all. It has been removed in favour of Noise `Rekey()` plus short sessions.
+
+**Content.** Content keys are not forward-secret by nature. A ReadCap decrypts its content for as long as the ciphertext exists. This is inherent to a storage system and is documented as a non-goal.
+
+**Node keys.** Provider keys rotate every 24 h and DHT keys every 48 h. Old period keys are not stored: they are re-derived from `node_secret` when needed, then zeroized.
+
+---
+
+## Ed25519 Usage Rules
+
+- Verification MUST use strict mode (`verify_strict` in `ed25519-dalek`), which rejects non-canonical encodings and small-order public keys.
+- Signatures always cover a complete fixed-layout prefix of the record, starting at its type byte. Each record type has a distinct type byte, so cross-type signature confusion is impossible.
+- Blinded signing for Mutable Pointers uses the RFC 8032 algorithm with a blinded scalar and a derived nonce prefix (see [Mutable Content](mutable-content.md#key-blinding)). Implementations MUST NOT reuse the master key's `hash_prefix` with the blinded scalar.
+
+---
+
+## X25519 Usage Rules
+
+- Recipients MUST reject an all-zero shared secret (`was_contributory() == false` in `x25519-dalek`), which results from small-order ephemeral keys.
+- Ephemeral keys MUST be generated fresh for every recipient entry, including dummy entries.
 
 ---
 
 ## Post-Quantum Migration Path
 
-The current primitive set (X25519, Ed25519, ChaCha20-Poly1305) is not quantum-resistant. When quantum-safe algorithms are sufficiently standardized and performant, I2PFS SHOULD migrate:
+The v1 suite is not quantum-resistant for key agreement or signatures.
 
-| Current | Replacement | Status |
-|---------|-------------|--------|
-| X25519 key agreement | ML-KEM (CRYSTALS-Kyber, FIPS 203) | Standardized; awaiting I2P adoption |
-| Ed25519 signatures | ML-DSA (CRYSTALS-Dilithium, FIPS 204) | Standardized; larger keys |
-| ChaCha20-Poly1305 | No change needed | 256-bit symmetric keys already quantum-resistant |
+| Current | Planned replacement | Notes |
+|---|---|---|
+| X25519 (ReadCap wrapping, Noise) | X25519 + ML-KEM-768 hybrid (FIPS 203) | Recipient entries grow from 84 to ~1,170 bytes; `MAX_RECIPIENTS` would drop accordingly |
+| Ed25519 (records) | ML-DSA-44 (FIPS 204) or hybrid | 2,420-byte signatures do not fit the 10 KiB DHT budget at current record counts; needs a record-format redesign |
+| ChaCha20-Poly1305, BLAKE3 | unchanged | 256-bit symmetric security is adequate |
 
-The hybrid approach (X25519 + ML-KEM combined key agreement) SHOULD be used during the transition period to maintain security against both classical and quantum adversaries simultaneously.
+The highest-priority item is "harvest now, decrypt later" protection for wrapped ReadCaps, because a recorded root block can be stored indefinitely. A future suite `0x02` will introduce the hybrid KEM for recipient entries first. Content that must stay confidential against a future quantum adversary SHOULD be shared by passing ReadCaps out of band over a channel with post-quantum protection, rather than through recipient entries.
 
-Algorithm identifiers are versioned in all wire formats to support this migration. See [Types, Constants & Wire Formats](types-constants.md) for version field definitions.
+Every wire object carries `version` and, where relevant, `suite` fields, so a new suite can be deployed without ambiguity. See [Cryptographic Agility](security.md#cryptographic-agility-and-upgrades).

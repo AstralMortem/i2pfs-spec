@@ -4,138 +4,222 @@
 
 ## Two-Object Access Model
 
-Content retrieval in I2PFS requires **two distinct objects**. Neither alone is sufficient:
+Retrieving content takes **two objects**. Each one alone is useless to an adversary:
 
-| Object | Size | Visibility | Purpose |
-|--------|------|-----------|---------|
-| **ACI** (Anonymous Content Identifier) | 38 bytes | Public, shareable | Uniquely identifies a piece of content; used for DHT lookup and block verification |
-| **ReadCap** (Read Capability) | 76 bytes | Secret | Contains the keys required to decrypt and verify the content |
+| Object | Size | Secrecy | Grants |
+|---|---|---|---|
+| **ACI** (Anonymous Content Identifier) | 36 bytes | Shareable | Finding providers, fetching ciphertext, verifying every block |
+| **ReadCap** (Read Capability) | 36 bytes | Secret | Decrypting chunks |
 
-An adversary who obtains only the ACI can locate and download the ciphertext but **cannot decrypt it**. An adversary who obtains only the ReadCap has decryption keys but **cannot locate the data** without the ACI. Both are required.
+- **ACI only:** the holder can locate and download the ciphertext but not read it.
+- **ReadCap only:** the holder has the key but cannot find the data. DHT keys, locators and the AnonSwap PSK all derive from the ACI.
+- **Recipients** don't need the ReadCap passed to them separately: it sits in the root block, wrapped to their X25519 recipient keys. For them, the ACI plus their own recipient secret key is enough.
 
 ---
 
-## ACI Binary Structure
-
-The ACI is a **38-byte fixed-width** binary value:
+## ACI Structure
 
 ```
-Byte offset:  0    1    2    3    4    5   ...  37
-              ├────┬─────────┬────┬─────────────────┤
-              │Ver │ Codec   │Hash│  Content Hash   │
-              │ 1B │   2B    │ 1B │     32 bytes    │
-              └────┴─────────┴────┴─────────────────┘
+Byte:   0        1        3        4                                   36
+        ├────────┼────────┼────────┼───────────────────────────────────┤
+        │version │ codec  │ hash   │          content_hash             │
+        │  0x01  │ u16 LE │  0x1E  │   BLAKE3(serialized block)        │
+        └────────┴────────┴────────┴───────────────────────────────────┘
 ```
 
 | Field | Offset | Size | Values |
-|-------|--------|------|--------|
-| `version` | 0 | 1 byte | `0x01` |
-| `codec` | 1 | 2 bytes | `0x0000` = raw, `0x0001` = i2pfs-dag |
-| `hash_algo` | 3 | 1 byte | `0x1E` = BLAKE3 |
-| `content_hash` | 4 | 32 bytes | `BLAKE3(encrypted_root_block_payload)` |
+|---|---|---|---|
+| `version` | 0 | 1 | `0x01` |
+| `codec` | 1 | 2 | `0x0000` RAW leaf · `0x0001` ROOT · `0x0002` INDEX |
+| `hash_algo` | 3 | 1 | `0x1E` BLAKE3-256 |
+| `content_hash` | 4 | 32 | `BLAKE3(block bytes)`, over the entire serialized block |
 
-!!! important "ACI hashes ciphertext, not plaintext"
-    `content_hash` is the BLAKE3 hash of the **encrypted** root block payload. This means:
+!!! important "One rule for every block"
+    `content_hash` is always the hash of the **complete serialized block** exactly as it travels on the wire and as it is stored. That holds for root, index and leaf blocks alike. It has three consequences:
 
-    - The ACI can be verified by any holder of the ciphertext without decryption
-    - No secret material is needed to compute or verify the ACI
-    - The ACI does NOT directly commit to the plaintext content — plaintext correctness is verified via the ReadCap
+    - Any node can verify any block against its ACI without a key, so providers and replicas reject corrupt data before storing or forwarding it.
+    - The root ACI covers everything in the root block, including the recipient entries and the list of children. Through the children's ACIs it covers every byte of the DAG.
+    - An ACI never commits to plaintext. Plaintext integrity comes from AEAD tags, checked with the ReadCap.
+
+```rust
+pub const ACI_LEN: usize = 36;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Aci([u8; ACI_LEN]);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum Codec { Raw = 0x0000, Root = 0x0001, Index = 0x0002 }
+
+impl Aci {
+    pub const VERSION: u8 = 0x01;
+    pub const HASH_BLAKE3: u8 = 0x1E;
+
+    pub fn for_block(codec: Codec, block: &[u8]) -> Self {
+        let mut b = [0u8; ACI_LEN];
+        b[0] = Self::VERSION;
+        b[1..3].copy_from_slice(&(codec as u16).to_le_bytes());
+        b[3] = Self::HASH_BLAKE3;
+        b[4..].copy_from_slice(blake3::hash(block).as_bytes());
+        Aci(b)
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Result<Self, AciError> {
+        let b: [u8; ACI_LEN] = b.try_into().map_err(|_| AciError::Length)?;
+        if b[0] != Self::VERSION { return Err(AciError::Version); }
+        if u16::from_le_bytes([b[1], b[2]]) > 2 { return Err(AciError::Codec); }
+        if b[3] != Self::HASH_BLAKE3 { return Err(AciError::HashAlgo); }
+        Ok(Aci(b))
+    }
+
+    pub fn content_hash(&self) -> &[u8; 32] { self.0[4..].try_into().unwrap() }
+    pub fn as_bytes(&self) -> &[u8; ACI_LEN] { &self.0 }
+
+    /// ACIs are public, so ordinary comparison is fine here.
+    pub fn verify(&self, block: &[u8]) -> bool {
+        blake3::hash(block).as_bytes() == self.content_hash()
+    }
+}
+```
 
 ---
 
-## ReadCap Binary Structure
-
-The ReadCap is the secret capability required to decrypt content. It is a **76-byte fixed-width** binary structure:
+## ReadCap Structure
 
 ```
-Byte offset:  0                           31  32                          63  64         75
-              ├──────────────────────────────┬───────────────────────────────┬─────────────┤
-              │      content_root_key        │        blind_factor            │ version_tag │
-              │         32 bytes             │          32 bytes              │  12 bytes   │
-              └──────────────────────────────┴───────────────────────────────┴─────────────┘
+Byte:   0        1        2                4                                  36
+        ├────────┼────────┼────────────────┼──────────────────────────────────┤
+        │version │ suite  │   reserved     │        content_root_key          │
+        │  0x01  │  0x01  │    0x0000      │           32 bytes               │
+        └────────┴────────┴────────────────┴──────────────────────────────────┘
 ```
 
-| Field | Offset | Size | Description |
-|-------|--------|------|-------------|
-| `content_root_key` | 0 | 32 bytes | Root key for deriving all per-chunk encryption keys |
-| `blind_factor` | 32 | 32 bytes | Secret value used in root block commitment verification |
-| `version_tag` | 64 | 12 bytes | `"I2PFSReadCap1"` — format validation magic |
+```rust
+#[derive(Clone, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
+pub struct ReadCap {
+    pub content_root_key: [u8; 32],
+}
 
-!!! danger "ReadCap is never transmitted in plaintext"
-    The ReadCap is distributed to authorized consumers via the encrypted recipient header in the root block. It is wrapped with X25519 ECIES per recipient. Unauthorized nodes who receive the root block cannot extract the ReadCap.
+impl ReadCap {
+    pub fn generate() -> Self {
+        let mut k = [0u8; 32];
+        rand_core::OsRng.fill_bytes(&mut k);
+        ReadCap { content_root_key: k }
+    }
+
+    pub fn to_bytes(&self) -> [u8; 36] {
+        let mut b = [0u8; 36];
+        b[0] = 0x01; // version
+        b[1] = 0x01; // suite
+        b[4..].copy_from_slice(&self.content_root_key);
+        b
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        if b.len() != 36 || b[0] != 0x01 || b[1] != 0x01 || b[2..4] != [0, 0] {
+            return None;
+        }
+        Some(ReadCap { content_root_key: b[4..].try_into().unwrap() })
+    }
+}
+```
+
+!!! danger "ReadCap handling"
+    - A ReadCap is never sent to the network in plaintext. It travels either wrapped inside a recipient entry or out of band, as the fragment of an `i2pfs:` link.
+    - Implementations MUST zeroize ReadCaps after use and MUST NOT log them.
+    - A ReadCap must never be reused for a second publication. Reusing it would make chunk keys repeat across two different plaintexts.
 
 ---
 
-## DHT Key Derivation
+## Keys Derived from the Root ACI
 
-Content is located in the DHT using a key derived from the ACI and a time-based epoch:
+Everything a node does on the network for a piece of content is keyed by functions of the **root** ACI and the current `content_epoch`:
 
-```python
-DHT_key := HKDF-SHA256(
-    ikm  = ACI_bytes,           # 38 bytes; contains no secret material
-    salt = "I2PFS-DHT-key",
-    info = uint64_le(epoch),    # epoch = unix_time_seconds / 21600  (6-hour epochs)
-    len  = 32
-)
+```rust
+pub fn dht_key(aci: &Aci, epoch: u32) -> [u8; 32] {
+    kdf("I2PFS v1 dht key", &[aci.as_bytes(), &epoch.to_le_bytes()])
+}
+pub fn locator_key(aci: &Aci, epoch: u32) -> [u8; 32] {
+    kdf("I2PFS v1 provider locator", &[aci.as_bytes(), &epoch.to_le_bytes()])
+}
+pub fn session_psk(aci: &Aci, epoch: u32) -> [u8; 32] {
+    kdf("I2PFS v1 anonswap psk", &[aci.as_bytes(), &epoch.to_le_bytes()])
+}
 ```
 
-### Why Epoch Rotation?
+This yields three levels of knowledge:
 
-A static ACI→DHT_key mapping allows long-term DHT observation to build a persistent content→location map. Epoch rotation means that observing DHT traffic in epoch N reveals no useful information for epoch N+1.
+| Party | Knows | Can |
+|---|---|---|
+| DHT router storing records | `dht_key` | Store and return opaque records; it **cannot** read locators or contact providers for that content |
+| ACI holder | ACI, therefore `dht_key`, `locator_key` and `psk` | Find providers, open AnonSwap sessions, download ciphertext |
+| ACI + ReadCap holder | Everything | Read the content |
 
-The 6-hour epoch provides four rotation points per day, balancing privacy against the cost of re-announcement.
+### Why epoch rotation?
 
-**Provider re-announcement timing:** Providers MUST re-announce content in the DHT at the start of each new epoch while also re-announcing before their current-epoch TTL expires. This ensures continuous availability across epoch boundaries.
+With a static ACI→DHT-key mapping, an observer could build a permanent map of which DHT keys are popular and who stores them. Because DHT keys change every 6 hours and are one-way functions of the ACI, observations from one epoch are useless in the next unless the observer already knows the ACI. Leaf and index blocks are never announced on their own: only the root's DHT key exists in the DHT. That keeps announcement traffic independent of file size and leaks nothing about how large a file is.
+
+Providers announce under the next epoch's key during the last 30 minutes of the current one (see [Replication](replication.md#announcement-schedule)), so records are always in place when consumers switch epochs.
 
 ---
 
-## Human-Readable Encoding
-
-ACIs and ReadCaps use Base32 encoding (RFC 4648, no padding) for human display and out-of-band sharing:
+## Text Encoding
 
 ```
-ACI:     i2pfs:[BASE32(aci_bytes)]
-ReadCap: i2pfsrc:[BASE32(readcap_bytes)]
+ACI:          i2pfs:<base32(aci)>
+ReadCap:      i2pfsrc:<base32(readcap)>
+Access link:  i2pfs:<base32(aci)>#i2pfsrc:<base32(readcap)>
 ```
 
-For a combined retrieval link (ACI + ReadCap together):
+Example access link (an ACI and a ReadCap, each 36 bytes, so 58 Base32 characters each):
 
 ```
-i2pfs:[BASE32(aci_bytes)]#i2pfsrc:[BASE32(readcap_bytes)]
+i2pfs:aeaqahupnvcwzfrkobdakj2gca6rn3wgynawue2q5qcrwbqxxew6dojlli#i2pfsrc:aeaqaaalvjsbfx3gfjeabka3cra7uozmoouhq665a2jqwznbirtfc532hi
 ```
 
-The `#` separator mirrors the URL fragment convention, where the fragment (ReadCap) is treated as local-only material that should never be logged, transmitted to servers, or included in access logs.
+The `#` separator follows the URL-fragment convention: software that handles links MUST treat everything after `#` as local-only and MUST NOT log it, send it to servers or include it in access logs. Base32 (RFC 4648, no padding, lowercase) is case-insensitive and safe in file names and QR codes.
 
-**Base32 rationale:** Case-insensitive; avoids visually ambiguous characters (0/O, 1/l/I); safe for copy-paste and QR codes.
+```rust
+pub fn encode_link(aci: &Aci, cap: Option<&ReadCap>) -> String {
+    let enc = &data_encoding::BASE32_NOPAD;
+    let mut s = format!("i2pfs:{}", enc.encode(aci.as_bytes()).to_lowercase());
+    if let Some(cap) = cap {
+        s.push_str("#i2pfsrc:");
+        s.push_str(&enc.encode(&cap.to_bytes()).to_lowercase());
+    }
+    s
+}
+
+pub fn decode_link(s: &str) -> Option<(Aci, Option<ReadCap>)> {
+    let enc = &data_encoding::BASE32_NOPAD;
+    let (aci_part, cap_part) = match s.split_once('#') {
+        Some((a, c)) => (a, Some(c)),
+        None => (s, None),
+    };
+    let aci_b32 = aci_part.strip_prefix("i2pfs:")?.to_ascii_uppercase();
+    let aci = Aci::from_bytes(&enc.decode(aci_b32.as_bytes()).ok()?).ok()?;
+    let cap = match cap_part {
+        Some(c) => {
+            let b32 = c.strip_prefix("i2pfsrc:")?.to_ascii_uppercase();
+            Some(ReadCap::from_bytes(&enc.decode(b32.as_bytes()).ok()?)?)
+        }
+        None => None,
+    };
+    Some((aci, cap))
+}
+```
 
 ---
 
-## ACI Verification
+## Verification Pipeline
 
-Any node that holds an encrypted block can verify it against an ACI **without decryption**:
+Every received block passes through the same checks, in this order, before it touches storage or the decryptor:
 
-```python
-def verify_block(block_data: bytes, block_tag: bytes, aci: ACI) -> bool:
-    actual_hash = BLAKE3(block_data || block_tag)
-    return actual_hash == aci.content_hash
-```
+| Step | Check | Needs key? | On failure |
+|---|---|---|---|
+| 1 | `len ≤ MAX_BLOCK_SIZE` | no | Drop; close session `TOO_LARGE` |
+| 2 | `BLAKE3(block) == aci.content_hash` | no | Drop; mark provider bad for this retrieval |
+| 3 | Codec-specific structure (`I2DG` / `I2IX` rules) | no | Drop; `PROTOCOL_ERROR` |
+| 4 | AEAD open of the chunk | ReadCap | Treat as malicious root (see below) |
 
-This enables providers to verify integrity of blocks they store and serve without ever having the ReadCap. A tampered or corrupt block is always detected before it reaches a consumer.
-
----
-
-## Root Block Commitment
-
-The root ACI's `content_hash` commits to both the chunk table and the blind_factor:
-
-```python
-root_commitment := BLAKE3(
-    leaf_aci[0] || leaf_aci[1] || ... || leaf_aci[N-1] || blind_factor
-)
-```
-
-This means:
-
-1. **Chunk table integrity:** The list of all leaf chunk ACIs cannot be modified without breaking the root commitment
-2. **Publisher binding:** The `blind_factor` (secret to the publisher) is included in the commitment, preventing an adversary who has the plaintext from computing the same root ACI without the ReadCap
-3. **Verified on decryption:** The consumer recomputes this commitment after extracting `blind_factor` from the ReadCap, providing final proof that the received root block is authentic
+A block that passes step 2 cannot be wrong for that ACI. If step 4 fails anyway, the *root* was built maliciously, for example by a publisher who wrapped a ReadCap that does not match the chunks. Re-fetching cannot fix this, so the retrieval fails with `DECRYPTION_FAILED`.
